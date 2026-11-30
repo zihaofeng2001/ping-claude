@@ -10,6 +10,7 @@ Subagents inspired by https://x.com/wenhaocha1/status/2124906658317152408
 The workflow: many worker agents (Gemini, Codex, or anything else) write the code. One
 Claude session sits beside them. It cannot write code, and you never read its output.
 When you want a second opinion in a worker thread, you tell the worker to ping Claude.
+On a longer task the worker also pings on its own, at a few checkpoints.
 The worker is free to overrule Claude, and it must rewrite Claude's take in its own
 words before it shows you anything.
 
@@ -38,6 +39,7 @@ flowchart LR
 |---|---|
 | Claude cannot write code | Hard. The advisor starts with `--tools "Read,Grep,Glob"`, so no edit or shell tool exists in its session. `ping-claude` refuses to start if you configure a tool that can write or execute. The session also runs with `--restricted`: your Claude Code settings, hooks, plugins and skills are not loaded, and the file tools cannot read outside the worker's checkout. |
 | One advisor for all workers | Hard. Every ping to a model resumes that model's one Claude Code session, and a file lock makes concurrent pings take turns. Worktrees of one repository share an advisor; different repositories get different advisors, and so do different directories outside git. |
+| The worker pings Claude on its own at checkpoints | Soft. The checkpoints are in the server's MCP instructions, in the tool description and in the rules file. The worker model decides when one applies; nothing forces it. |
 | You never read Claude's output | By design. The advisor has no interface. Its answers go to the worker and to a local log file. |
 | Claude sees the uncommitted work | Hard. `ping-claude` runs `git status` and `git diff HEAD` in the worker's checkout and attaches the result to every ping, so it does not depend on the worker. |
 | The worker may overrule Claude and must rewrite its take; when it overrules, it must name the risk Claude raised and say why it does not hold | Soft. This is an instruction in the server's MCP instructions, in the tool description and after every answer. The worker model follows it; nothing forces it. |
@@ -139,6 +141,7 @@ ping-claude ask "Is fetch_with_retry safe to call from async handlers?" \
 |---|---|
 | Antigravity CLI with Gemini 4 Neon | Full workflow with a real Claude Fable advisor. Also waited 130 s on one tool call without a timeout. |
 | Claude Code 2.1.332 | Tool call works. |
+| Pings without asking, Antigravity CLI with Gemini 4 Neon | One run: given a task that deletes files, with no mention of Claude, Neon pinged before it edited anything, changed its plan on the points Claude raised, and reported the exchange in its own words. |
 | Gemini CLI, Codex | Not tested yet. The commands above follow each CLI's `mcp add` help. |
 | Subagents: Antigravity CLI with Gemini 4 Neon, Codex 0.172.0 with GPT-6.2-Astra | Neon called `run_subagent`, the Astra subagent wrote the file, and Neon checked it. Called directly over MCP, a subagent was also continued by session and was refused a write next to the checkout. |
 
@@ -152,16 +155,44 @@ The worker calls `ask_claude` with the question, its own position, and pointers 
 files. Claude reads the code itself and answers the worker. The worker then reports to
 you in its own words: what it asked, where it agrees or disagrees, and what it decided.
 
-The worker gets these rules when it connects (the MCP `instructions`), in the tool
-description, and again after every answer, so no rules file is needed. If your worker
-still needs a firmer hint, add the rules in [GEMINI.sample.md](GEMINI.sample.md) to its
-rules file (`AGENTS.md`, `GEMINI.md`, or similar). The quick setup does that for you.
+The server gives the worker these rules three times: when it connects (the MCP
+`instructions`), in the tool description, and again after every answer. Not every client
+shows the first two to the model from the start. Antigravity lists only the tool names
+and lets the model read a description when it is about to call the tool, so there the
+rules reach the model only once it pings. Put the rules in
+[GEMINI.sample.md](GEMINI.sample.md) into the worker's rules file (`AGENTS.md`,
+`GEMINI.md`, or similar) to have them in place from the first message. Without that,
+the worker does not ping on its own. The quick setup does it for you.
 
 Claude only has the tools `Read`, `Grep` and `Glob`, so it cannot run `git diff`.
 `ping-claude` does that for it: every ping carries `git status --short` and
 `git diff HEAD` of the worker's checkout, up to 60,000 characters. The worker only has
 to pass the right `workdir`, which the tool marks as required. Test output and anything
 else that is not in the files still has to go in `context`.
+
+### Pings without asking
+
+On a longer task the worker does not wait for you. It is told to ping Claude on its own
+at four checkpoints:
+
+| Checkpoint | When |
+|---|---|
+| Plan | Before it commits to a plan or design that spans several files or is hard to change later. |
+| Doubt | When it is choosing between approaches and the evidence does not settle it, when a second attempt at the same failure has not fixed it, or when it is about to rely on something about the code that it could not verify. |
+| Risk | Before a step that is hard to undo or costly to get wrong: deleting or migrating data, changing a public interface or schema, security, permissions, concurrency, money, or anything that deploys. |
+| Done | Before it reports a task as done that took many steps or changed several files. With subagents: once, on the combined result. |
+
+It is also told what not to do: no ping for small, mechanical or easily reverted
+changes, all open questions in one ping, and no stopping to ask you first. In its report
+it says that it pinged, what Claude raised, and what it did about it.
+
+The list is yours to change. It is in your rules file, between the `ping-claude`
+markers; edit it there to say what counts as important in your work, for example
+"before any change under `billing/`". To go back to pings only when you ask, set
+`PING_CLAUDE_PROACTIVE=off` and delete the checkpoint rules from your rules file.
+
+Each ping uses Claude at `xhigh` effort and takes a minute or more, and pings to one
+repository take turns. More checkpoints mean more waiting and more usage.
 
 ### Tools
 
@@ -275,6 +306,7 @@ All settings are environment variables of the `ping-claude` process.
 | `PING_CLAUDE_MODEL` | `claude-fable-5-2` | Default advisor model: an alias or a full model name. |
 | `PING_CLAUDE_EFFORT` | `xhigh` | Default reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. |
 | `PING_CLAUDE_TOOLS` | `Read,Grep,Glob` | Advisor tools. Only `Read`, `Grep`, `Glob`, `WebSearch` and `WebFetch` are accepted. The two web tools cannot change files, but a prompt injection in your code could use them to send code out in a URL. |
+| `PING_CLAUDE_PROACTIVE` | `on` | `on` tells the worker to ping Claude on its own at the checkpoints. `off` leaves pings to your request. |
 | `PING_CLAUDE_WAIT` | `50` | Seconds a tool call blocks before it returns a ticket. Raise it if your client allows long tool calls. |
 | `PING_CLAUDE_TIMEOUT` | `1800` | Seconds before one Claude call or one subagent run is abandoned. `0` means no limit. |
 | `PING_CLAUDE_SCOPE` | per repository, or per directory outside git | Name of the advisor to use. Set one value everywhere to share a single advisor across repositories. |

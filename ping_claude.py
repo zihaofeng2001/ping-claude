@@ -33,7 +33,7 @@ THREAD_LOCKS = {}  # stands in for flock where there is none
 RUNNING = set()  # Claude and Codex processes this process is waiting for
 STOPPING = threading.Event()
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 READ_ONLY_TOOLS = ("Read", "Grep", "Glob", "WebSearch", "WebFetch")
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -66,10 +66,32 @@ CONTRACT = (
     "name each specific risk it raised and say why that risk does not hold."
 )
 
+# When the worker pings without being asked. Left out with PING_CLAUDE_PROACTIVE=off.
+CHECKPOINTS = (
+    "Also call it on your own, without being asked, at these checkpoints of a longer task. "
+    "Plan: before you commit to a plan or design that spans several files or is hard to "
+    "change later. Doubt: when you are choosing between approaches and the evidence does "
+    "not settle it, when a second attempt at the same failure has not fixed it, or when you "
+    "are about to rely on something about the code that you could not verify. Risk: before "
+    "a step that is hard to undo or costly to get wrong, such as deleting or migrating data, "
+    "changing a public interface or schema, security, permissions, concurrency, money, or "
+    "anything that deploys. Done: before you report a task as done that took many steps or "
+    "changed several files. Do not ping for small, mechanical or easily reverted changes, "
+    "and put all open questions into one ping, because each ping takes a minute or more. "
+    "Do not stop to ask the user first: ping, decide, and go on. When you pinged on your "
+    "own, say so in your report: what you asked, what Claude raised, and what you did "
+    "about it. "
+)
+
+SUBAGENT_CHECKPOINT = (
+    " When all subagents of this task have reported and you have checked their work, ping "
+    "Claude once on the combined result before you report it done, unless the change is small."
+)
+
 ASK_DESCRIPTION = (
     "Ask Claude for a second opinion. Claude is a separate, read-only advisor model that "
     "remembers earlier pings from every agent thread on this repository. Call this when the "
-    "user asks you to ping Claude or wants a second opinion. Send the question plus things "
+    "user asks you to ping Claude or wants a second opinion. %sSend the question plus things "
     "Claude can check for itself (file paths, an error message, your current position); "
     "Claude reads the code on its own, so do not send only your conclusion. Always pass "
     "workdir, the checkout or worktree you work in: its uncommitted changes (git status "
@@ -141,7 +163,7 @@ STARTS = {
 TOOLS = [
     {
         "name": "ask_claude",
-        "description": ASK_DESCRIPTION,
+        "description": ASK_DESCRIPTION % "",  # the server puts the checkpoints in: ask_description()
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -294,6 +316,15 @@ def switch(name, default):
     if value not in ("on", "off", "1", "0", "true", "false", "yes", "no"):
         raise AdvisorError("PING_CLAUDE_%s must be on or off (got %r)" % (name, value))
     return value in ("on", "1", "true", "yes")
+
+
+def proactive():
+    """Whether the worker is told to ping Claude on its own at checkpoints."""
+    return switch("PROACTIVE", "on")
+
+
+def ask_description():
+    return ASK_DESCRIPTION % (CHECKPOINTS if proactive() else "")
 
 
 def subagents_enabled():
@@ -607,7 +638,8 @@ def delegate(task, workdir, session=None, model=None, effort=None):
 
 def wrap_report(result):
     return '<subagent_report model="%s" effort="%s" session="%s">\n%s\n</subagent_report>\n\n%s' % (
-        result["model"], result["effort"], result["session"], result["report"].strip(), SUBAGENT_CONTRACT)
+        result["model"], result["effort"], result["session"], result["report"].strip(),
+        SUBAGENT_CONTRACT + (SUBAGENT_CHECKPOINT if proactive() else ""))
 
 
 class Job:
@@ -626,6 +658,8 @@ class Server:
     def __init__(self):
         self.thread = env("THREAD", uuid.uuid4().hex[:4])
         self.subagents = subagents_enabled()
+        self.tools = [dict(TOOLS[0], description=ask_description())] + TOOLS[1:] + (
+            SUBAGENT_TOOLS if self.subagents else [])
         self.jobs = {}
         self.last = {}  # the newest job of each kind, by the tool that waits for it
         self.out_lock = threading.Lock()
@@ -659,13 +693,13 @@ class Server:
                     "protocolVersion": wanted if wanted in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "ping-claude", "version": __version__},
-                    "instructions": ASK_DESCRIPTION + (
+                    "instructions": ask_description() + (
                         "\n\n" + SUBAGENT_DESCRIPTION if self.subagents else ""),
                 }
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": TOOLS + (SUBAGENT_TOOLS if self.subagents else [])}
+                result = {"tools": self.tools}
             elif method == "tools/call":
                 text, failed = self.call_tool(params.get("name"), params.get("arguments") or {})
                 result = {"content": [{"type": "text", "text": text}], "isError": failed}
@@ -758,6 +792,7 @@ def main(argv=None):
         seconds("WAIT", "50")
         seconds("TIMEOUT", "1800")
         subagents = subagent_settings() if subagents_enabled() else None
+        checkpoints = proactive()
         if threading.current_thread() is threading.main_thread():
             for name in ("SIGTERM", "SIGHUP"):
                 if hasattr(signal, name):
@@ -790,6 +825,7 @@ def main(argv=None):
                 print("model:    %s (default)" % model)
                 print("effort:   %s (default)" % effort)
                 print("tools:    %s" % tools)
+                print("proactive: %s" % ("on" if checkpoints else "off"))
                 print("subagents: %s" % ("%s, effort %s, fast %s" % (
                     subagents[0], subagents[1], "on" if subagents[2] else "off") if subagents else "off"))
                 for name in sorted(sessions):

@@ -74,7 +74,7 @@ class PingClaudeTest(unittest.TestCase):
             FAKE_SESSIONS=os.path.join(self.tmp, "sessions.json"),
         )
         for name in ("PING_CLAUDE_TOOLS", "PING_CLAUDE_WAIT", "PING_CLAUDE_MODEL", "PING_CLAUDE_EFFORT",
-                     "PING_CLAUDE_THREAD", "PING_CLAUDE_TIMEOUT", "PING_CLAUDE_SUBAGENTS",
+                     "PING_CLAUDE_THREAD", "PING_CLAUDE_TIMEOUT", "PING_CLAUDE_SUBAGENTS", "PING_CLAUDE_PROACTIVE",
                      "PING_CLAUDE_SUBAGENT_MODEL", "PING_CLAUDE_SUBAGENT_EFFORT", "PING_CLAUDE_SUBAGENT_FAST"):
             self.env.pop(name, None)
 
@@ -357,6 +357,31 @@ class PingClaudeTest(unittest.TestCase):
         self.assertIn("session:  claude-fable-5-2  pings=1", status)
         self.assertEqual(self.cli("reset").returncode, 0)
         self.assertIn("(none yet)", self.cli("status").stdout)
+
+    def test_worker_is_told_to_ping_on_its_own_unless_that_is_turned_off(self):
+        def told(client):
+            return (client.request("initialize")["result"]["instructions"],
+                    client.request("tools/list")["result"]["tools"][0]["description"])
+
+        for text in told(self.client()):
+            self.assertIn("on your own, without being asked", text)
+            self.assertIn("before a step that is hard to undo", text)
+            self.assertNotIn("%s", text)
+        for text in told(self.client(PING_CLAUDE_PROACTIVE="off")):
+            self.assertNotIn("on your own", text)
+            self.assertIn("Call this when the user asks you to ping Claude", text)
+            self.assertNotIn("%s", text)
+
+        report, _ = self.subagent_client().tool("run_subagent", task="t", workdir=self.workdir)
+        self.assertIn("ping Claude once on the combined result", report)
+        report, _ = self.subagent_client(PING_CLAUDE_PROACTIVE="off").tool(
+            "run_subagent", task="t", workdir=self.workdir)
+        self.assertNotIn("ping Claude", report)
+
+        self.assertIn("proactive: on", self.cli("status").stdout)
+        run = self.cli("serve", PING_CLAUDE_PROACTIVE="sometimes")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("PING_CLAUDE_PROACTIVE must be on or off", run.stderr)
 
     def subagent_client(self, **extra):
         return self.client(PING_CLAUDE_SUBAGENTS="on", **extra)
