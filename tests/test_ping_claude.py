@@ -14,6 +14,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(os.path.dirname(HERE), "ping_claude.py")
 FAKE = os.path.join(HERE, "fake_claude.py")
+FAKE_CODEX = os.path.join(HERE, "fake_codex.py")
 sys.path.insert(0, os.path.dirname(HERE))
 import ping_claude  # noqa: E402
 
@@ -58,20 +59,23 @@ class PingClaudeTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.workdir = os.path.join(self.tmp, "work")
         os.mkdir(self.workdir)
-        fake_bin = os.path.join(self.tmp, "claude")
-        with open(fake_bin, "w") as f:
-            f.write('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, FAKE))
-        os.chmod(fake_bin, 0o755)
+        fake_bin, fake_codex_bin = os.path.join(self.tmp, "claude"), os.path.join(self.tmp, "codex")
+        for path, script in ((fake_bin, FAKE), (fake_codex_bin, FAKE_CODEX)):
+            with open(path, "w") as f:
+                f.write('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, script))
+            os.chmod(path, 0o755)
         self.env = dict(
             os.environ,
             PING_CLAUDE_BIN=fake_bin,
+            PING_CLAUDE_CODEX_BIN=fake_codex_bin,
             PING_CLAUDE_HOME=os.path.join(self.tmp, "state"),
             PING_CLAUDE_SCOPE="test",
             FAKE_LOG=os.path.join(self.tmp, "calls.jsonl"),
             FAKE_SESSIONS=os.path.join(self.tmp, "sessions.json"),
         )
         for name in ("PING_CLAUDE_TOOLS", "PING_CLAUDE_WAIT", "PING_CLAUDE_MODEL", "PING_CLAUDE_EFFORT",
-                     "PING_CLAUDE_THREAD"):
+                     "PING_CLAUDE_THREAD", "PING_CLAUDE_TIMEOUT", "PING_CLAUDE_SUBAGENTS",
+                     "PING_CLAUDE_SUBAGENT_MODEL", "PING_CLAUDE_SUBAGENT_EFFORT", "PING_CLAUDE_SUBAGENT_FAST"):
             self.env.pop(name, None)
 
     def client(self, **extra):
@@ -353,6 +357,121 @@ class PingClaudeTest(unittest.TestCase):
         self.assertIn("session:  claude-fable-5-2  pings=1", status)
         self.assertEqual(self.cli("reset").returncode, 0)
         self.assertIn("(none yet)", self.cli("status").stdout)
+
+    def subagent_client(self, **extra):
+        return self.client(PING_CLAUDE_SUBAGENTS="on", **extra)
+
+    def test_subagents_are_off_until_they_are_turned_on(self):
+        client = self.client()
+        self.assertEqual(len(client.request("tools/list")["result"]["tools"]), 2)
+        self.assertNotIn("subagent", client.request("initialize")["result"]["instructions"])
+        refused = client.request("tools/call", {"name": "run_subagent", "arguments": {"task": "t"}})
+        self.assertIn("Unknown tool", refused["error"]["message"])
+        self.assertEqual(self.calls(), [])
+        self.assertIn("subagents: off", self.cli("status").stdout)
+
+        client = self.subagent_client()
+        self.assertEqual([tool["name"] for tool in client.request("tools/list")["result"]["tools"]],
+                         ["ask_claude", "claude_reply", "run_subagent", "subagent_reply"])
+        self.assertIn("subagent", client.request("initialize")["result"]["instructions"])
+        self.assertIn("subagents: gpt-6.2-astra, effort medium, fast on",
+                      self.cli("status", PING_CLAUDE_SUBAGENTS="on").stdout)
+        run = self.cli("serve", PING_CLAUDE_SUBAGENTS="maybe")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("PING_CLAUDE_SUBAGENTS", run.stderr)
+
+    def test_subagent_works_in_the_checkout_inside_the_sandbox(self):
+        text, failed = self.subagent_client().tool(
+            "run_subagent", task="Add a retry to fetch()\nKeep the API.", workdir=self.workdir)
+        self.assertFalse(failed, text)
+        self.assertIn("FAKE REPORT on: Add a retry to fetch()", text)
+        self.assertNotIn("Working on it.", text)  # only the final message is the report
+        self.assertIn("not a verified result", text)
+        session = re.search(r'<subagent_report model="gpt-6.2-astra" effort="medium" '
+                            r'session="([0-9a-f-]{36})">', text).group(1)
+
+        call = self.calls()[0]
+        self.assertEqual(call["args"][0], "exec")
+        self.assertEqual(self.flag(call, "--model"), "gpt-6.2-astra")
+        self.assertIn('sandbox_mode="workspace-write"', call["args"])
+        self.assertIn('model_reasoning_effort="medium"', call["args"])
+        self.assertIn('service_tier="fast"', call["args"])
+        self.assertIn('approval_policy="never"', call["args"])
+        self.assertEqual(call["subagents"], "off")  # a ping-claude inside Codex starts no subagents
+        self.assertFalse([arg for arg in call["args"] if "danger" in arg])
+        self.assertEqual(os.path.realpath(call["cwd"]), self.workdir)
+        self.assertIn("You are a subagent.", call["prompt"])
+        self.assertTrue(call["prompt"].endswith("Task:\nAdd a retry to fetch()\nKeep the API."))
+
+        text, failed = self.subagent_client().tool(  # another agent session can continue it
+            "run_subagent", task="Now add a test.", workdir=self.workdir, session=session,
+            model="gpt-6.2-sol", effort="High")
+        self.assertFalse(failed, text)
+        self.assertIn('model="gpt-6.2-sol" effort="high" session="%s"' % session, text)
+        again = self.calls()[1]
+        self.assertEqual(again["args"][:3], ["exec", "resume", session])
+        self.assertEqual(self.flag(again, "--model"), "gpt-6.2-sol")
+        self.assertIn('model_reasoning_effort="high"', again["args"])
+        self.assertIn('sandbox_mode="workspace-write"', again["args"])
+        self.assertEqual(again["prompt"], "Now add a test.")  # it already knows its role
+
+    def test_environment_sets_the_subagent_model_and_effort(self):
+        self.subagent_client(PING_CLAUDE_SUBAGENT_MODEL="gpt-6.2-sol", PING_CLAUDE_SUBAGENT_EFFORT="ultra",
+                             PING_CLAUDE_SUBAGENT_FAST="off").tool("run_subagent", task="t", workdir=self.workdir)
+        call = self.calls()[0]
+        self.assertEqual(self.flag(call, "--model"), "gpt-6.2-sol")
+        self.assertIn('model_reasoning_effort="ultra"', call["args"])
+        self.assertFalse([arg for arg in call["args"] if "service_tier" in arg])
+        run = self.cli("serve", PING_CLAUDE_SUBAGENTS="on", PING_CLAUDE_SUBAGENT_FAST="ultrafast")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("PING_CLAUDE_SUBAGENT_FAST must be on or off", run.stderr)
+        run = self.cli("serve", PING_CLAUDE_SUBAGENTS="on", PING_CLAUDE_SUBAGENT_EFFORT='x" -c y="')
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("effort must be one of", run.stderr)
+
+    def test_bad_subagent_input_never_reaches_codex(self):
+        client = self.subagent_client()
+        for arguments in ({"session": "--dangerously-bypass-approvals-and-sandbox"}, {"session": "last"},
+                          {"model": "--oss"}, {"effort": 'high" -c sandbox_mode="danger-full-access'},
+                          {"task": " "}, {"workdir": os.path.join(self.tmp, "missing")}):
+            text, failed = client.tool("run_subagent", **dict({"task": "t", "workdir": self.workdir}, **arguments))
+            self.assertTrue(failed, text)
+        self.assertEqual(self.calls(), [])
+
+    def test_subagent_failure_is_reported_to_the_agent(self):
+        client = self.subagent_client()
+        text, failed = client.tool("run_subagent", task="t", workdir=self.workdir, model="unavailable-model")
+        self.assertTrue(failed)
+        self.assertIn("The subagent could not finish", text)
+        self.assertIn("is not supported", text)
+        self.assertNotIn("A warning.", text)
+        text, failed = self.subagent_client(PING_CLAUDE_CODEX_BIN=os.path.join(self.tmp, "nope")).tool(
+            "run_subagent", task="t", workdir=self.workdir)
+        self.assertTrue(failed)
+        self.assertIn("Codex CLI not found", text)
+
+    def test_subagents_run_side_by_side_and_are_collected_by_ticket(self):
+        client = self.subagent_client(FAKE_SLEEP="1")
+        tickets = []
+        for name in ("one", "two"):
+            text, failed = client.tool("run_subagent", task=name, workdir=self.workdir, wait_seconds=0)
+            self.assertFalse(failed)
+            self.assertIn("subagent_reply", text)
+            tickets.append(re.search(r"ticket (\w+)", text).group(1))
+        for name, ticket in zip(("one", "two"), tickets):
+            self.assertIn("FAKE REPORT on: " + name, client.tool("subagent_reply", ticket=ticket, wait_seconds=30)[0])
+        self.assertIn("FAKE REPORT on: two", client.tool("subagent_reply")[0])  # no ticket: latest
+        self.assertIn("No question is waiting", client.tool("claude_reply")[0])  # not mixed up with pings
+        first, second = self.calls()
+        self.assertLess(second["start"], first["end"])  # no lock: they overlap
+
+    def test_subagent_that_runs_too_long_is_stopped_and_can_be_continued(self):
+        pid_file = os.path.join(self.tmp, "pid")
+        text, failed = self.subagent_client(FAKE_SLEEP="30", FAKE_PID=pid_file, PING_CLAUDE_TIMEOUT="1").tool(
+            "run_subagent", task="endless", workdir=self.workdir)
+        self.assertTrue(failed)
+        self.assertRegex(text, r"PING_CLAUDE_TIMEOUT.*pass session [0-9a-f-]{36}\.")
+        self.assertGone(pid_file)
 
     @unittest.skipUnless(shutil.which("git"), "git is not installed")
     def test_uncommitted_changes_are_attached_without_the_worker(self):

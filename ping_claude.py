@@ -6,6 +6,11 @@ two tools, ask_claude and claude_reply. All sessions that work on the same
 repository share ONE persistent Claude Code session per advisor model,
 serialized by a file lock and started with read-only tools, so the advisor
 cannot change code.
+
+With PING_CLAUDE_SUBAGENTS=on the server adds run_subagent and subagent_reply:
+the agent hands coding tasks to subagents, which the Codex CLI runs in a
+sandbox. Subagents are the opposite of the advisor: many, parallel, and able
+to write.
 """
 import argparse
 import hashlib
@@ -25,16 +30,20 @@ except ImportError:  # Windows has no flock; pings are then serialized per proce
     fcntl = None
 
 THREAD_LOCKS = {}  # stands in for flock where there is none
-RUNNING = set()  # Claude processes this process is waiting for
+RUNNING = set()  # Claude and Codex processes this process is waiting for
 STOPPING = threading.Event()
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 READ_ONLY_TOOLS = ("Read", "Grep", "Glob", "WebSearch", "WebFetch")
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MODEL = "claude-fable-5-2"
 DEFAULT_EFFORT = "xhigh"
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+SUBAGENT_MODEL = "gpt-6.2-astra"
+SUBAGENT_EFFORT = "medium"
+SUBAGENT_EFFORTS = EFFORTS + ("ultra",)
+SESSION_ID = re.compile(r"^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$")
 DIFF_LIMIT = 60000  # characters of git status and diff attached to one ping
 MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}$")
 
@@ -80,6 +89,54 @@ REPLY_DESCRIPTION = (
     "The same rules apply to the answer: it is advice, you may overrule it, and you "
     "rewrite it in your own words before the user sees it."
 )
+
+SUBAGENT_DESCRIPTION = (
+    "Hand a coding task to a subagent: a separate coding model, run by the Codex CLI, that "
+    "edits files and runs commands in workdir inside a sandbox. Call this when the user asks "
+    "for subagents, or to get independent pieces of work done in parallel while you "
+    "orchestrate. The subagent knows nothing about your conversation, so the task must stand "
+    "on its own: what to change, where, what done looks like, and what to leave alone. "
+    "Subagents that run at the same time must not edit the same files: give them separate "
+    "files or separate worktrees. If each of them builds or runs tests, give each its own "
+    "worktree, or tell each to run only the tests of its own part, because builds and test "
+    "runs in one checkout get in each other's way. To run several at once, start each with wait_seconds 0 "
+    "and collect the results with subagent_reply. The result is the subagent's own report, "
+    "not a verified fact: check the changes yourself (git diff, tests) before you rely on "
+    "them or tell the user the work is done. To send follow-up work to the same subagent "
+    "with its memory intact, pass the session from its result. Leave model and effort out "
+    "unless the user names one."
+)
+
+SUBAGENT_REPLY_DESCRIPTION = (
+    "Wait for a subagent that run_subagent started and that returned a ticket. Without a "
+    "ticket it returns the subagent started most recently from this thread. The same rule "
+    "applies to the result: it is the subagent's own report, and you check the changes "
+    "yourself."
+)
+
+SUBAGENT_PROMPT = (
+    "You are a subagent. Another coding agent, the orchestrator, gives you the task below "
+    "and checks your work afterwards; no human reads your reply. Do the task and nothing "
+    "beyond it. Do not commit, push, or change files outside this checkout unless the task "
+    "says so. Other subagents may be editing other files in the same repository at the same "
+    "time, so leave alone every file that the task does not name or need. If the task "
+    "cannot be done as written, stop and say why instead of guessing. End with a short "
+    "report: the files you changed, what you ran to check the work and what it showed, and "
+    "anything unfinished or uncertain."
+)
+
+SUBAGENT_CONTRACT = (
+    "The text above is the subagent's own report, not a verified result. Before you rely on "
+    "it or tell the user the work is done, look at what changed in the checkout (git status, "
+    "git diff) and run the tests yourself. To give this subagent follow-up work with its "
+    "memory intact, call run_subagent again with this session."
+)
+
+# The tool that starts a job: its required text, who then works, and the tool that waits.
+STARTS = {
+    "ask_claude": ("question", "Claude", "claude_reply"),
+    "run_subagent": ("task", "The subagent", "subagent_reply"),
+}
 
 TOOLS = [
     {
@@ -135,6 +192,59 @@ TOOLS = [
     },
 ]
 
+SUBAGENT_TOOLS = [  # listed only with PING_CLAUDE_SUBAGENTS=on
+    {
+        "name": "run_subagent",
+        "description": SUBAGENT_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "The complete brief. The subagent sees nothing else: say what to "
+                    "change, where, what done looks like, and what to leave alone.",
+                },
+                "workdir": {
+                    "type": "string",
+                    "description": "Absolute path of the checkout or worktree the subagent works in. "
+                    "It can write there and nowhere else.",
+                },
+                "session": {
+                    "type": "string",
+                    "description": "Session from an earlier result, to continue that subagent. "
+                    "Leave it out to start a new subagent.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Subagent model, only when the user names one.",
+                },
+                "effort": {
+                    "type": "string",
+                    "enum": list(SUBAGENT_EFFORTS),
+                    "description": "Reasoning effort, only when the user asks for one.",
+                },
+                "wait_seconds": {
+                    "type": "integer",
+                    "description": "How long to block for the report before a ticket is returned. "
+                    "Use 0 to start several subagents at once.",
+                },
+            },
+            "required": ["task", "workdir"],
+        },
+    },
+    {
+        "name": "subagent_reply",
+        "description": SUBAGENT_REPLY_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ticket": {"type": "string", "description": "Ticket returned by run_subagent."},
+                "wait_seconds": {"type": "integer", "description": "How long to block for the report."},
+            },
+        },
+    },
+]
+
 
 class AdvisorError(Exception):
     """Claude could not be asked, or did not answer."""
@@ -177,6 +287,29 @@ def advisor_effort(requested=None):
     if effort not in EFFORTS:
         raise AdvisorError("effort must be one of %s (got %r)" % (", ".join(EFFORTS), effort))
     return effort
+
+
+def switch(name, default):
+    value = env(name, default).lower()
+    if value not in ("on", "off", "1", "0", "true", "false", "yes", "no"):
+        raise AdvisorError("PING_CLAUDE_%s must be on or off (got %r)" % (name, value))
+    return value in ("on", "1", "true", "yes")
+
+
+def subagents_enabled():
+    """Subagents can write, so they are off until PING_CLAUDE_SUBAGENTS turns them on."""
+    return switch("SUBAGENTS", "off")
+
+
+def subagent_settings(model=None, effort=None):
+    """Model, effort and fast mode of one subagent: the worker's choice, else the environment."""
+    model = str(model or "").strip() or env("SUBAGENT_MODEL", SUBAGENT_MODEL)
+    if not MODEL_NAME.match(model):
+        raise AdvisorError("Not a model name: %r" % model)
+    effort = (str(effort or "").strip() or env("SUBAGENT_EFFORT", SUBAGENT_EFFORT)).lower()
+    if effort not in SUBAGENT_EFFORTS:  # it goes into a -c override, so no free text
+        raise AdvisorError("effort must be one of %s (got %r)" % (", ".join(SUBAGENT_EFFORTS), effort))
+    return model, effort, switch("SUBAGENT_FAST", "on")
 
 
 def repo_scope(workdir):
@@ -292,6 +425,29 @@ def stop(signum, frame):
     raise SystemExit(128 + signum)
 
 
+def run_cli(cmd, prompt, cwd, name, env=None):
+    """Run one agent CLI to its end: exit code, stdout, stderr. The code is None after a timeout."""
+    if STOPPING.is_set():
+        raise AdvisorError("ping-claude is shutting down.")
+    try:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", cwd=cwd, env=env,
+        )
+    except FileNotFoundError:
+        raise AdvisorError("%s CLI not found (%s). Install it and sign in." % (name, cmd[0]))
+    RUNNING.add(proc)
+    try:
+        stdout, stderr = proc.communicate(prompt, timeout=seconds("TIMEOUT", "1800") or None)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        return None, stdout, stderr
+    finally:
+        RUNNING.discard(proc)
+    return proc.returncode, stdout, stderr
+
+
 def run_claude(prompt, workdir, home, model, effort, session_flag, session_id):
     cmd = [
         env("BIN", "claude"), "-p",
@@ -308,31 +464,16 @@ def run_claude(prompt, workdir, home, model, effort, session_flag, session_id):
         session_flag, session_id,
         "--output-format", "json",
     ]
-    if STOPPING.is_set():
-        raise AdvisorError("ping-claude is shutting down.")
-    try:
-        proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", cwd=os.path.join(home, "cwd"),
-        )
-    except FileNotFoundError:
-        raise AdvisorError("Claude Code CLI not found (%s). Install it and sign in." % cmd[0])
-    RUNNING.add(proc)
-    try:
-        stdout, stderr = proc.communicate(prompt, timeout=seconds("TIMEOUT", "1800") or None)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.communicate()
+    code, stdout, stderr = run_cli(cmd, prompt, os.path.join(home, "cwd"), "Claude Code")
+    if code is None:
         raise AdvisorError("Claude did not answer within PING_CLAUDE_TIMEOUT.")
-    finally:
-        RUNNING.discard(proc)
     try:
         data = json.loads(stdout)
     except ValueError:
         data = {}
     if not isinstance(data, dict):
         data = {}
-    if proc.returncode != 0 or data.get("is_error") or not isinstance(data.get("result"), str) \
+    if code != 0 or data.get("is_error") or not isinstance(data.get("result"), str) \
             or not data["result"]:
         detail = data.get("result") or stderr.strip() or stdout.strip() or "no output"
         raise AdvisorError(str(detail)[-2000:])
@@ -415,8 +556,63 @@ def wrap(reply):
         reply["model"], reply["effort"], reply["answer"].strip(), CONTRACT)
 
 
+def delegate(task, workdir, session=None, model=None, effort=None):
+    """Run one subagent turn with the Codex CLI and return its report, session, model and effort."""
+    model, effort, fast = subagent_settings(model, effort)
+    workdir = os.path.realpath(workdir)
+    if not os.path.isdir(workdir):
+        raise AdvisorError("workdir is not a directory: %s" % workdir)
+    session = str(session or "").strip()
+    if session and not SESSION_ID.match(session):  # also keeps a CLI flag out of this place
+        raise AdvisorError("Not a subagent session: %r" % session)
+    cmd = [env("CODEX_BIN", "codex"), "exec"] + (["resume", session] if session else []) + [
+        "--json", "--skip-git-repo-check", "--model", model,
+        # Sandboxed: the subagent writes inside workdir, which is its cwd. Never the bypass flag.
+        "-c", 'sandbox_mode="workspace-write"',
+        "-c", 'approval_policy="never"',  # nobody is there to approve; the sandbox is the limit
+        "-c", 'model_reasoning_effort="%s"' % effort,
+        # Codex's fast mode: quicker answers for more usage. A model without it ignores this.
+    ] + (["-c", 'service_tier="fast"'] if fast else []) + ["-"]
+    prompt = task.strip() if session else "%s\n\nTask:\n%s" % (SUBAGENT_PROMPT, task.strip())
+    # If Codex has ping-claude among its own MCP servers, that copy must not hand out
+    # subagents again: a subagent does not start subagents.
+    code, stdout, stderr = run_cli(cmd, prompt, workdir, "Codex",
+                                   dict(os.environ, PING_CLAUDE_SUBAGENTS="off"))
+
+    report = error = ""
+    for line in stdout.splitlines():  # one JSON event per line; the last agent message is the report
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind, item = event.get("type"), event.get("item")
+        if kind == "thread.started":
+            session = str(event.get("thread_id") or session)
+        elif kind == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
+            report = str(item.get("text") or report)
+        elif kind == "turn.failed" and isinstance(event.get("error"), dict):
+            error = str(event["error"].get("message") or error)
+        elif kind == "error":
+            error = str(event.get("message") or error)
+    if code is None:
+        raise AdvisorError(
+            "The subagent did not finish within PING_CLAUDE_TIMEOUT and was stopped. What it changed "
+            "so far is in the checkout.%s" % (" To continue it, pass session %s." % session if session else ""))
+    if code != 0 or not report:
+        raise AdvisorError((error or stderr.strip() or "no output")[-2000:])
+    return {"report": report, "session": session, "model": model, "effort": effort}
+
+
+def wrap_report(result):
+    return '<subagent_report model="%s" effort="%s" session="%s">\n%s\n</subagent_report>\n\n%s' % (
+        result["model"], result["effort"], result["session"], result["report"].strip(), SUBAGENT_CONTRACT)
+
+
 class Job:
-    def __init__(self):
+    def __init__(self, who):
+        self.who = who  # "Claude" or "The subagent"
         self.ticket = uuid.uuid4().hex[:8]
         self.started = time.time()
         self.done = threading.Event()
@@ -429,8 +625,9 @@ class Server:
 
     def __init__(self):
         self.thread = env("THREAD", uuid.uuid4().hex[:4])
+        self.subagents = subagents_enabled()
         self.jobs = {}
-        self.last = None
+        self.last = {}  # the newest job of each kind, by the tool that waits for it
         self.out_lock = threading.Lock()
 
     def send(self, message):
@@ -462,12 +659,13 @@ class Server:
                     "protocolVersion": wanted if wanted in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "ping-claude", "version": __version__},
-                    "instructions": ASK_DESCRIPTION,
+                    "instructions": ASK_DESCRIPTION + (
+                        "\n\n" + SUBAGENT_DESCRIPTION if self.subagents else ""),
                 }
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": TOOLS}
+                result = {"tools": TOOLS + (SUBAGENT_TOOLS if self.subagents else [])}
             elif method == "tools/call":
                 text, failed = self.call_tool(params.get("name"), params.get("arguments") or {})
                 result = {"content": [{"type": "text", "text": text}], "isError": failed}
@@ -481,20 +679,23 @@ class Server:
         self.send({"jsonrpc": "2.0", "id": request_id, "result": result})
 
     def call_tool(self, name, args):
-        if name == "ask_claude":
-            question = args.get("question")
-            if not isinstance(question, str) or not question.strip():
-                return "ask_claude needs a non-empty question.", True
-            job = Job()
-            self.jobs[job.ticket] = self.last = job
+        known = name in ("ask_claude", "claude_reply") or (
+            self.subagents and name in ("run_subagent", "subagent_reply"))
+        if known and name in STARTS:
+            need, who, waiter = STARTS[name]
+            if not isinstance(args.get(need), str) or not args[need].strip():
+                return "%s needs a non-empty %s." % (name, need), True
+            job = Job(who)
+            self.jobs[job.ticket] = self.last[waiter] = job
             # Not a daemon thread: if the agent session ends mid-question, this process
             # stays alive until Claude finishes, so the session lock is never dropped early.
             # It must be said outright, because a thread inherits daemon from its parent.
-            threading.Thread(target=self.run_job, args=(job, args), daemon=False).start()
-        elif name == "claude_reply":
-            job = self.jobs.get(args.get("ticket")) if args.get("ticket") else self.last
+            threading.Thread(target=self.run_job, args=(job, name, args), daemon=False).start()
+        elif known:
+            job = self.jobs.get(args.get("ticket")) if args.get("ticket") else self.last.get(name)
             if job is None:
-                return "No question is waiting for an answer in this thread.", True
+                return "No %s is waiting for an answer in this thread." % (
+                    "question" if name == "claude_reply" else "subagent"), True
         else:
             raise ValueError("Unknown tool: %s" % name)
 
@@ -502,22 +703,27 @@ class Server:
         if not isinstance(wait, int) or isinstance(wait, bool) or wait < 0:
             wait = seconds("WAIT", "50")
         if not job.done.wait(wait):
+            waiter = "claude_reply" if job.who == "Claude" else "subagent_reply"
             return (
-                "Claude is still working (ticket %s, %d s so far). Call claude_reply with this "
-                "ticket to keep waiting. Do not guess what Claude will say."
-                % (job.ticket, time.time() - job.started)
+                "%s is still working (ticket %s, %d s so far). Call %s with this ticket to keep "
+                "waiting. Do not guess the result."
+                % (job.who, job.ticket, time.time() - job.started, waiter)
             ), False
         if job.error:
-            return "Claude could not answer: %s" % job.error, True
-        return wrap(job.answer), False
+            return "%s could not finish: %s" % (job.who, job.error), True
+        return job.answer, False
 
-    def run_job(self, job, args):
+    def run_job(self, job, name, args):
+        workdir = args.get("workdir") or os.getcwd()
         try:
-            job.answer = ask(
-                args["question"], args.get("workdir") or os.getcwd(), self.thread,
-                args.get("context") or "", args.get("paths") or (),
-                args.get("model"), args.get("effort"),
-            )
+            if name == "ask_claude":
+                job.answer = wrap(ask(
+                    args["question"], workdir, self.thread, args.get("context") or "",
+                    args.get("paths") or (), args.get("model"), args.get("effort"),
+                ))
+            else:
+                job.answer = wrap_report(delegate(
+                    args["task"], workdir, args.get("session"), args.get("model"), args.get("effort")))
         except Exception as e:
             job.error = str(e)
         finally:
@@ -527,7 +733,8 @@ class Server:
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="ping-claude",
-        description="One read-only Claude advisor that any coding agent can ping over MCP.",
+        description="One read-only Claude advisor that any coding agent can ping over MCP, "
+                    "plus optional Codex subagents.",
     )
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command")
@@ -550,6 +757,7 @@ def main(argv=None):
         model, effort = advisor_model(), advisor_effort()
         seconds("WAIT", "50")
         seconds("TIMEOUT", "1800")
+        subagents = subagent_settings() if subagents_enabled() else None
         if threading.current_thread() is threading.main_thread():
             for name in ("SIGTERM", "SIGHUP"):
                 if hasattr(signal, name):
@@ -582,6 +790,8 @@ def main(argv=None):
                 print("model:    %s (default)" % model)
                 print("effort:   %s (default)" % effort)
                 print("tools:    %s" % tools)
+                print("subagents: %s" % ("%s, effort %s, fast %s" % (
+                    subagents[0], subagents[1], "on" if subagents[2] else "off") if subagents else "off"))
                 for name in sorted(sessions):
                     if sessions[name].get("alias_of"):
                         print("alias:    %s -> %s" % (name, sessions[name]["alias_of"]))

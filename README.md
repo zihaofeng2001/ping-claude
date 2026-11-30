@@ -1,8 +1,11 @@
 # ping-claude
 
-One read-only Claude advisor that any coding agent can ping for a second opinion.
+One read-only Claude advisor that any coding agent can ping for a second opinion, plus
+optional Codex subagents that the agent can hand coding tasks to.
 
 Inspired by https://x.com/jon_barron/status/2126793821606629749
+
+Subagents inspired by https://x.com/wenhaocha1/status/2124906658317152408
 
 The workflow: many worker agents (Gemini, Codex, or anything else) write the code. One
 Claude session sits beside them. It cannot write code, and you never read its output.
@@ -13,6 +16,9 @@ words before it shows you anything.
 `ping-claude` is the piece that connects the two sides: a single-file MCP server with
 no dependencies. A ping is one tool call, so the worker asks, waits, and gets the
 answer inside the same turn. Nothing is passed through shared files.
+
+The same server can also give a worker [subagents](#subagents): a second coding model
+that the worker hands tasks to. That part is optional and off by default.
 
 ```mermaid
 flowchart LR
@@ -42,6 +48,8 @@ flowchart LR
 - The [Claude Code](https://code.claude.com/docs) CLI, installed and signed in on the same
   machine (`claude` on your `PATH`). It must know the `--restricted` flag; 2.1.332 is the
   version tested. Each ping uses your Claude usage.
+- For subagents only: the [Codex](https://github.com/openai/codex) CLI, installed and
+  signed in (`codex` on your `PATH`). 0.172.0 is the version tested.
 - macOS or Linux. Windows is untested; it has no `flock`, so only pings from the same
   agent session are serialized there.
 
@@ -113,6 +121,7 @@ ping-claude ask "Is fetch_with_retry safe to call from async handlers?" \
 | Antigravity CLI with Gemini 4 Neon | Full workflow with a real Claude Fable advisor. Also waited 130 s on one tool call without a timeout. |
 | Claude Code 2.1.332 | Tool call works. |
 | Gemini CLI, Codex | Not tested yet. The commands above follow each CLI's `mcp add` help. |
+| Subagents: Antigravity CLI with Gemini 4 Neon, Codex 0.172.0 with GPT-6.2-Astra | Neon called `run_subagent`, the Astra subagent wrote the file, and Neon checked it. Called directly over MCP, a subagent was also continued by session and was refused a write next to the checkout. |
 
 ## Use it
 
@@ -183,6 +192,75 @@ its first answer. If the full name already had a session by then, that first ali
 ran in a session of its own and the advisor does not remember it. Every answer states
 which model and effort produced it.
 
+## Subagents
+
+A worker can stay the orchestrator and hand pieces of the work to subagents: a second
+coding model that writes the code. The setup this was built for is Gemini 4 Neon as the
+orchestrator, GPT-6.2-Astra as the subagents, and Claude Fable as the advisor.
+
+The subagents are run by the Codex CLI (`codex exec`). Codex used to have its own MCP
+server for this, `codex mcp-server`, but removed it in version 0.154.0, so Codex itself
+has nothing left that you could add to your agent. `ping-claude` fills that gap.
+
+Subagents can write, so they are off until you turn them on where you register the
+server:
+
+```bash
+agy mcp add --env PING_CLAUDE_WAIT=300 --env PING_CLAUDE_SUBAGENTS=on ping-claude -- ping-claude
+```
+
+For headless runs, also allow `mcp(ping-claude/run_subagent)` and
+`mcp(ping-claude/subagent_reply)`. Then say what you want delegated:
+
+> Give the parser, the CLI flags and the tests to three subagents. Check their work,
+> then ping Claude on the result.
+
+Say "subagents" outright. A worker that is not told to delegate often writes the code
+itself or uses the subagents its own CLI comes with. To make it the habit, add this to
+the worker's rules file:
+
+```markdown
+For coding work that splits into independent parts, call run_subagent once per part and
+stay the orchestrator. Give each subagent its own files; if they build or run tests, give
+each its own git worktree. Check every report against the diff and the tests yourself.
+```
+
+| Tool | Purpose |
+|---|---|
+| `run_subagent(task, workdir, session?, model?, effort?, wait_seconds?)` | Start a subagent on a task, or continue an earlier one with `session`. Blocks until the report arrives or the wait runs out; then it returns a ticket. |
+| `subagent_reply(ticket?, wait_seconds?)` | Keep waiting for a report. Without a ticket it returns this thread's latest subagent. |
+
+Subagents are the opposite of the advisor in every respect:
+
+| | Advisor | Subagents |
+|---|---|---|
+| Default model | Claude Fable 5.2 | GPT-6.2-Astra |
+| Run by | Claude Code | Codex |
+| Can write | No | Yes, in the worker's checkout |
+| How many | One per repository; pings take turns | As many as the worker starts; they run side by side |
+| Memory | One session shared by every thread | One session per subagent; pass `session` to continue it |
+
+What holds, and how firmly:
+
+| Rule | How it is enforced |
+|---|---|
+| A subagent writes only in the worker's checkout | Hard. Codex always starts with its `workspace-write` sandbox and with `workdir` as its directory; `ping-claude` never passes a flag that turns the sandbox off. The sandbox also lets it write to the system's temporary directories. |
+| The worker checks the work before it relies on it | Soft. Every report is followed by the instruction to look at the diff and run the tests. |
+| Subagents stay out of each other's way | Not enforced. Two subagents in one checkout can overwrite each other's edits, and their builds and test runs can collide even when their files differ. The worker is told to give them separate files, and separate worktrees when they build or test. |
+| A subagent starts no subagents of its own | Hard for the usual case. If Codex has `ping-claude` among its own MCP servers, the copy inside a subagent gets `PING_CLAUDE_SUBAGENTS=off`. An `on` written into Codex's own MCP configuration would override that, so do not put one there. |
+| A subagent does not commit or push | Soft. It is told so in its prompt. |
+
+A subagent is your normal Codex: your `~/.codex/config.toml`, your `AGENTS.md` and the
+MCP servers of Codex all apply. `ping-claude` sets four things over that: the model
+(GPT-6.2-Astra), the effort (`medium`), the sandbox, and Codex's fast mode. Fast mode is
+on by default: answers come quicker and each one uses more of your Codex usage. Turn it
+off with `PING_CLAUDE_SUBAGENT_FAST=off`. A model that has no fast mode ignores the
+setting. A run that takes longer than `PING_CLAUDE_TIMEOUT` is
+stopped; the error names the session, so the worker can continue it.
+
+If your agent has no MCP, it does not need `ping-claude` for this: it can run
+`codex exec -m gpt-6.2-astra -s workspace-write "<task>"` in a shell.
+
 ## Configuration
 
 All settings are environment variables of the `ping-claude` process.
@@ -193,11 +271,16 @@ All settings are environment variables of the `ping-claude` process.
 | `PING_CLAUDE_EFFORT` | `xhigh` | Default reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. |
 | `PING_CLAUDE_TOOLS` | `Read,Grep,Glob` | Advisor tools. Only `Read`, `Grep`, `Glob`, `WebSearch` and `WebFetch` are accepted. The two web tools cannot change files, but a prompt injection in your code could use them to send code out in a URL. |
 | `PING_CLAUDE_WAIT` | `50` | Seconds a tool call blocks before it returns a ticket. Raise it if your client allows long tool calls. |
-| `PING_CLAUDE_TIMEOUT` | `1800` | Seconds before one Claude call is abandoned. `0` means no limit. |
+| `PING_CLAUDE_TIMEOUT` | `1800` | Seconds before one Claude call or one subagent run is abandoned. `0` means no limit. |
 | `PING_CLAUDE_SCOPE` | per repository, or per directory outside git | Name of the advisor to use. Set one value everywhere to share a single advisor across repositories. |
 | `PING_CLAUDE_THREAD` | random | Label for this worker thread in Claude's view. |
 | `PING_CLAUDE_HOME` | `~/.local/state/ping-claude` | Where sessions and logs are kept. |
 | `PING_CLAUDE_BIN` | `claude` | Path of the Claude Code CLI. |
+| `PING_CLAUDE_SUBAGENTS` | `off` | `on` adds the two subagent tools. |
+| `PING_CLAUDE_SUBAGENT_MODEL` | `gpt-6.2-astra` | Default subagent model: any model your Codex account can use. |
+| `PING_CLAUDE_SUBAGENT_EFFORT` | `medium` | Default subagent effort: `low`, `medium`, `high`, `xhigh`, `max` or `ultra`. |
+| `PING_CLAUDE_SUBAGENT_FAST` | `on` | Codex's fast mode for subagents: quicker, and more usage per answer. `off` leaves the speed to your Codex configuration. |
+| `PING_CLAUDE_CODEX_BIN` | `codex` | Path of the Codex CLI. |
 
 ## State and logs
 
@@ -234,8 +317,8 @@ If the stored session no longer exists, the next ping starts a new one.
 python3 -m unittest discover -s tests -v
 ```
 
-The tests run the real server process against a fake Claude CLI, so they need no
-network and no account.
+The tests run the real server process against a fake Claude CLI and a fake Codex CLI,
+so they need no network and no account.
 
 ## License
 
