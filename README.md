@@ -21,17 +21,7 @@ answer inside the same turn. Nothing is passed through shared files.
 The same server can also give a worker [subagents](#subagents): a second coding model
 that the worker hands tasks to. That part is optional and off by default.
 
-```mermaid
-flowchart LR
-    You -->|talk| A[Worker thread A]
-    You -->|talk| B[Worker thread B]
-    A -->|ask_claude| P1[ping-claude]
-    B -->|ask_claude| P2[ping-claude]
-    P1 --> L{{file lock:<br/>one ping at a time}}
-    P2 --> L
-    L -->|claude -p --resume| S[(One Claude session<br/>per repository and model)]
-    S -.->|read-only| R[Your code]
-```
+![How ping-claude works: you talk to the workers. Each worker reaches the ping-claude MCP server. ask_claude goes through a file lock, one ping at a time, to one read-only Claude session. The optional run_subagent starts Codex subagents, which write your code inside a sandbox.](docs/ping-claude-flow.png)
 
 ## What you get
 
@@ -76,20 +66,61 @@ session. Start a new `agy` session afterwards. The sections below do the same by
 
 ## Install
 
-Pick one.
+Pick one of the three.
+
+With `uv`:
 
 ```bash
-# Run straight from GitHub with uv, nothing to install:
-uvx --from git+https://github.com/zihaofeng2001/ping-claude ping-claude --version
-
-# Or install the command:
 uv tool install git+https://github.com/zihaofeng2001/ping-claude
-pipx install git+https://github.com/zihaofeng2001/ping-claude
+```
 
-# Or copy the single file to any server:
-curl -fsSL https://raw.githubusercontent.com/zihaofeng2001/ping-claude/main/ping_claude.py \
+With `pipx`:
+
+```bash
+pipx install git+https://github.com/zihaofeng2001/ping-claude
+```
+
+As a single file, on any machine that has Python:
+
+```bash
+mkdir -p ~/.local/bin && curl -fsSL https://raw.githubusercontent.com/zihaofeng2001/ping-claude/main/ping_claude.py \
   -o ~/.local/bin/ping-claude && chmod +x ~/.local/bin/ping-claude
 ```
+
+To try it without installing anything, straight from GitHub:
+
+```bash
+uvx --from git+https://github.com/zihaofeng2001/ping-claude ping-claude --version
+```
+
+## Update
+
+> [!IMPORTANT]
+> Run the command for the way you installed it, then start a new agent session. A
+> session that is already open keeps the old version until it ends.
+
+Installed with `uv`:
+
+```bash
+uv tool install --force git+https://github.com/zihaofeng2001/ping-claude
+```
+
+Installed with `pipx`:
+
+```bash
+pipx install --force git+https://github.com/zihaofeng2001/ping-claude
+```
+
+Installed as a single file: run the `curl` command from [Install](#install) again.
+
+Check the result with `ping-claude --version`. Your advisor sessions and logs are kept.
+
+The command above updates the program only. The MCP registration, the allowed tools and
+the rules in your rules file stay as they were. When a release adds a tool, a setting or
+new rules, paste the [quick setup](#quick-setup-with-antigravity) prompt into `agy`
+again: it can be run any number of times. It replaces the rules between the
+`ping-claude` markers in `~/.gemini/GEMINI.md`, so keep rules of your own outside those
+markers.
 
 ## Connect your worker agent
 
