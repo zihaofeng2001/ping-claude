@@ -53,6 +53,25 @@ flowchart LR
 - macOS or Linux. Windows is untested; it has no `flock`, so only pings from the same
   agent session are serialized there.
 
+## Quick setup with Antigravity
+
+Paste this into `agy`. It installs the command, registers the MCP server (with
+subagents on if Codex is installed), allows the tools, and adds the rules to your
+`~/.gemini/GEMINI.md`:
+
+```text
+Set up ping-claude on this machine. Run
+curl -fsSL https://raw.githubusercontent.com/zihaofeng2001/ping-claude/main/SETUP.md
+and follow the steps it prints, in order. When you are done, tell me what you installed
+and which files you changed.
+```
+
+The steps are in [SETUP.md](SETUP.md) and the rules in
+[GEMINI.sample.md](GEMINI.sample.md); read them first if you want to know what the agent
+will do. `agy` asks you to approve the steps that change its own configuration under
+`~/.gemini`; in a headless run (`agy -p`) nobody can approve them, so use an interactive
+session. Start a new `agy` session afterwards. The sections below do the same by hand.
+
 ## Install
 
 Pick one.
@@ -135,16 +154,8 @@ you in its own words: what it asked, where it agrees or disagrees, and what it d
 
 The worker gets these rules when it connects (the MCP `instructions`), in the tool
 description, and again after every answer, so no rules file is needed. If your worker
-still needs a firmer hint, add this to its rules file (`AGENTS.md`, `GEMINI.md`, or
-similar):
-
-```markdown
-When I ask you to ping Claude, call the ask_claude tool. Send the question, your own
-position, the files Claude should read, and your workdir. Claude's answer is advice: you
-may overrule it. Never paste it to me. Tell me in your own words what you asked, where
-you agree or disagree and why, and what you decided. If you overrule Claude, name each
-risk it raised and say why it does not hold.
-```
+still needs a firmer hint, add the rules in [GEMINI.sample.md](GEMINI.sample.md) to its
+rules file (`AGENTS.md`, `GEMINI.md`, or similar). The quick setup does that for you.
 
 Claude only has the tools `Read`, `Grep` and `Glob`, so it cannot run `git diff`.
 `ping-claude` does that for it: every ping carries `git status --short` and
@@ -216,14 +227,8 @@ For headless runs, also allow `mcp(ping-claude/run_subagent)` and
 > then ping Claude on the result.
 
 Say "subagents" outright. A worker that is not told to delegate often writes the code
-itself or uses the subagents its own CLI comes with. To make it the habit, add this to
-the worker's rules file:
-
-```markdown
-For coding work that splits into independent parts, call run_subagent once per part and
-stay the orchestrator. Give each subagent its own files; if they build or run tests, give
-each its own git worktree. Check every report against the diff and the tests yourself.
-```
+itself or uses the subagents its own CLI comes with. To make it the habit, put the
+subagent rules of [GEMINI.sample.md](GEMINI.sample.md) into the worker's rules file.
 
 | Tool | Purpose |
 |---|---|
