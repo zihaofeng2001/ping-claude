@@ -35,28 +35,37 @@ Find the absolute path of the command: `command -v ping-claude`, or
 `~/.local/bin/ping-claude` if that prints nothing. Run `<that path> --version`. It must
 print a version number. Use this absolute path in step 3.
 
+If `command -v ping-claude` printed nothing, the command is not on the user's `PATH`.
+Go on, and say so in step 6: agents without MCP tools, such as the workers of a swarm,
+call `ping-claude` by its name and do not find it until its directory is on the `PATH`.
+
 ## 3. Register the MCP server
 
 With `codex` installed:
 
 ```bash
-agy mcp add --env PING_CLAUDE_WAIT=300 --env PING_CLAUDE_SUBAGENTS=on ping-claude -- <absolute path>
+agy mcp add --env PING_CLAUDE_WAIT=150 --env PING_CLAUDE_SUBAGENTS=on ping-claude -- <absolute path>
 ```
 
 Without `codex`, leave out `--env PING_CLAUDE_SUBAGENTS=on`.
 
 ## 4. Allow the tools
 
-In `~/.gemini/antigravity-cli/settings.json`, add these four entries to the list
-`permissions.allow`. With subagents off, add only the first two. Create the file, the `permissions` object or the list if it is not
+In `~/.gemini/antigravity-cli/settings.json`, add these five entries to the list
+`permissions.allow`. With subagents off, add only the first three. Create the file, the `permissions` object or the list if it is not
 there. Keep every other key and every entry that is already in the file.
 
 ```json
 "mcp(ping-claude/ask_claude)",
 "mcp(ping-claude/claude_reply)",
+"command(ping-claude)",
 "mcp(ping-claude/run_subagent)",
 "mcp(ping-claude/subagent_reply)"
 ```
+
+The third entry is for agents that have no MCP tools, such as the workers of a swarm:
+it lets them run `ping-claude ask` in a shell, outside the terminal sandbox, without
+asking the user.
 
 Check that the file is still valid JSON.
 

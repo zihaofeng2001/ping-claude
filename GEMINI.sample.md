@@ -24,6 +24,13 @@
   decided. If you overrule Claude, name each risk it raised and say why it does not hold.
 - When you pinged on your own, say so in your report: what you asked, what Claude raised,
   and what you did about it.
+- In a swarm (`/swarm`), the coordinator pings Claude twice: on the split, before it adds
+  workers, and on the combined result, when the workers' changes are in its checkout. A
+  worker pings only at the Doubt and Risk checkpoints.
+- A swarm worker has no `ask_claude` tool. It runs this command in a shell instead, from
+  the root of its workspace and outside the terminal sandbox, and waits until it ends:
+  `ping-claude ask "<question>" --context "<your position and the evidence>" --thread <your name in the swarm>`
+- Do not post Claude's answer on the swarm's board either. Post what you decided and why.
 <!-- ping-claude:subagents (setup leaves out the rules below when subagents are off) -->
 - For coding work that splits into independent parts, call `run_subagent` once per part
   and stay the orchestrator. Use no other kind of subagent for this unless I ask for it.

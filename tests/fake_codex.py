@@ -4,9 +4,16 @@
 It understands `codex exec [resume <session>] --json ... -`, prints the same kind of
 JSON events as the real CLI, records every finished call in $FAKE_LOG, and sleeps
 $FAKE_SLEEP seconds. A model the account cannot use is an error, as with the real CLI.
+
+$FAKE_COMMAND is a command the subagent runs; with $FAKE_CHILD_PID a real process stands
+in for it, in a process group of its own as Codex starts them. $FAKE_OFFLINE is how many
+seconds the network is gone: the fake prints what the real CLI prints while it reconnects.
+$FAKE_FAIL is the message of a turn that fails. $FAKE_STDERR is what a call prints to
+stderr when it fails without a JSON event.
 """
 import json
 import os
+import subprocess
 import sys
 import time
 import uuid
@@ -40,6 +47,41 @@ if model == "unavailable-model":
     message = "The '%s' model is not supported when using Codex with a ChatGPT account." % model
     emit({"type": "error", "message": message})
     emit({"type": "turn.failed", "error": {"message": message}})
+    sys.exit(1)
+
+
+def command_event(kind, command, exit_code=None):
+    emit({"type": kind, "item": {"id": "item_c", "type": "command_execution", "command": command,
+                                 "aggregated_output": "", "exit_code": exit_code,
+                                 "status": "in_progress" if exit_code is None else "completed"}})
+
+
+command = os.environ.get("FAKE_COMMAND")
+if command:
+    command_event("item.started", command)
+    if os.environ.get("FAKE_CHILD_PID"):  # it also inherits our stdout, the pipe ping-claude reads
+        child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        with open(os.environ["FAKE_CHILD_PID"], "w") as f:
+            f.write(str(child.pid))
+
+offline = float(os.environ.get("FAKE_OFFLINE", "0"))
+if offline:
+    emit({"type": "error", "message": "Reconnecting... 2/5 (stream disconnected before completion: "
+                                      "Connection reset by peer (os error 54))"})
+    emit({"type": "item.completed", "item": {"id": "item_e", "type": "error",
+                                             "message": "stream disconnected before completion"}})
+    emit({"type": "error", "message": "Reconnecting... waiting for network (Connection failed: "
+                                      "error sending request)"})
+    time.sleep(offline)
+    command_event("item.completed", "echo back", 0)
+
+if os.environ.get("FAKE_STDERR"):
+    sys.stderr.write(os.environ["FAKE_STDERR"] + "\n")
+    sys.exit(1)
+
+if os.environ.get("FAKE_FAIL"):
+    emit({"type": "error", "message": os.environ["FAKE_FAIL"]})
+    emit({"type": "turn.failed", "error": {"message": os.environ["FAKE_FAIL"]}})
     sys.exit(1)
 
 time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))

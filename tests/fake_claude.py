@@ -4,7 +4,9 @@
 It understands the flags ping-claude passes, records every call in $FAKE_LOG,
 sleeps $FAKE_SLEEP seconds, and remembers sessions in $FAKE_SESSIONS the way
 the real CLI does: --resume fails for a session that --session-id never created,
-and a model the account cannot use is an error.
+--resume with --fork-session copies a session under the new --session-id,
+and a model the account cannot use is an error. $FAKE_ERROR is the message of a call
+that fails, such as the one the real CLI prints when the network is gone.
 """
 import json
 import os
@@ -34,21 +36,28 @@ if model == "unavailable-model":
                       "or you may not have access to it." % model}))
     sys.exit(1)
 
-sessions_path = os.environ["FAKE_SESSIONS"]
+if os.environ.get("FAKE_ERROR"):
+    print(json.dumps({"type": "result", "is_error": True, "result": os.environ["FAKE_ERROR"]}))
+    sys.exit(1)
+
+sessions_path = os.environ["FAKE_SESSIONS"]  # one id per line, so that parallel calls can add theirs
 try:
     with open(sessions_path) as f:
-        sessions = json.load(f)
-except (OSError, ValueError):
+        sessions = f.read().split()
+except OSError:
     sessions = []
 
-resume, new = value("--resume"), value("--session-id")
+resume, new, fork = value("--resume"), value("--session-id"), "--fork-session" in args
+if resume and new and not fork:
+    sys.stderr.write("Error: --session-id can only be used with --continue or --resume if "
+                     "--fork-session is also specified.\n")
+    sys.exit(1)
 if resume and resume not in sessions:
     sys.stderr.write("No conversation found with session ID: %s\n" % resume)
     sys.exit(1)
 if new:
-    sessions.append(new)
-    with open(sessions_path, "w") as f:
-        json.dump(sessions, f)
+    with open(sessions_path, "a") as f:
+        f.write(new + "\n")
 
 time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
 
@@ -57,7 +66,7 @@ with open(os.environ["FAKE_LOG"], "a") as f:
                         "start": started, "end": time.time()}) + "\n")
 
 question = prompt.split("Question:\n", 1)[-1].splitlines()[0]
-print(json.dumps({"type": "result", "is_error": False, "session_id": resume or new,
+print(json.dumps({"type": "result", "is_error": False, "session_id": new if fork else resume or new,
                   "result": "FAKE ANSWER to: " + question,
                   # like the real CLI: the full name of the advisor model, plus a small helper model
                   "modelUsage": {ALIASES.get(model, model): {"outputTokens": 40},

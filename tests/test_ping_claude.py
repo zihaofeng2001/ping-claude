@@ -75,7 +75,8 @@ class PingClaudeTest(unittest.TestCase):
         )
         for name in ("PING_CLAUDE_TOOLS", "PING_CLAUDE_WAIT", "PING_CLAUDE_MODEL", "PING_CLAUDE_EFFORT",
                      "PING_CLAUDE_THREAD", "PING_CLAUDE_TIMEOUT", "PING_CLAUDE_SUBAGENTS", "PING_CLAUDE_PROACTIVE",
-                     "PING_CLAUDE_SUBAGENT_MODEL", "PING_CLAUDE_SUBAGENT_EFFORT", "PING_CLAUDE_SUBAGENT_FAST"):
+                     "PING_CLAUDE_SUBAGENT_MODEL", "PING_CLAUDE_SUBAGENT_EFFORT", "PING_CLAUDE_SUBAGENT_FAST",
+                     "PING_CLAUDE_OFFLINE_AFTER", "PING_CLAUDE_NOTIFY"):
             self.env.pop(name, None)
 
     def client(self, **extra):
@@ -217,6 +218,17 @@ class PingClaudeTest(unittest.TestCase):
         self.assertIn("PING_CLAUDE_TIMEOUT", text)
         self.assertGone(pid_file)
 
+    def test_lost_network_is_named_in_the_error_of_a_ping(self):
+        gone = "API Error: Connection dropped (ECONNRESET). Check the proxy set in https_proxy, then try again."
+        text, failed = self.client(FAKE_ERROR=gone).tool("ask_claude", question="anyone there?")
+        self.assertTrue(failed)
+        self.assertIn("Claude could not finish: " + gone, text)
+        self.assertIn("This looks like a lost network connection. Tell the user so", text)
+        self.assertIn("lost network connection", self.cli("ask", "from the shell", FAKE_ERROR=gone).stderr)
+        text, failed = self.client().tool("ask_claude", question="q", model="unavailable-model")
+        self.assertTrue(failed)
+        self.assertNotIn("network", text)  # another kind of error is not blamed on the network
+
     def test_closed_session_lets_claude_finish(self):
         client = self.client(FAKE_SLEEP="1.5")
         client.tool("ask_claude", question="still wanted", wait_seconds=0)
@@ -277,8 +289,13 @@ class PingClaudeTest(unittest.TestCase):
     def assertGone(self, pid_file):
         with open(pid_file) as f:
             pid = int(f.read())
-        with self.assertRaises(ProcessLookupError):  # no orphan left to write to the session
-            os.kill(pid, 0)
+        for _ in range(100):  # a process that lost its parent is cleared away a moment later
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:  # no orphan left to write to the session
+                return
+            time.sleep(0.05)
+        self.fail("process %d still runs" % pid)
 
     def test_without_flock_threads_still_take_turns(self):
         self.addCleanup(setattr, ping_claude, "fcntl", ping_claude.fcntl)
@@ -325,6 +342,164 @@ class PingClaudeTest(unittest.TestCase):
         with open(os.path.join(state, "sessions.json")) as f:
             stored = json.load(f)["claude-fable-5-2"]["session_id"]
         self.assertEqual(stored, self.flag(self.calls()[0], "--session-id"))
+
+    def stored(self):
+        with open(os.path.join(self.env["PING_CLAUDE_HOME"], "test", "sessions.json")) as f:
+            return json.load(f)
+
+    def together(self, *pings):
+        """Send pings at the same time, each from an agent session of its own: (client, arguments)."""
+        workers = [threading.Thread(target=client.tool, args=("ask_claude",),
+                                    kwargs=dict(arguments, wait_seconds=60)) for client, arguments in pings]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+
+    def test_thread_that_names_itself_asks_on_a_branch_of_the_shared_advisor(self):
+        client = self.client()
+        self.assertIn("thread", client.request("tools/list")["result"]["tools"][0]["inputSchema"]["properties"])
+        client.tool("ask_claude", question="the plan")
+        text, failed = client.tool("ask_claude", question="my part", thread="parser")
+        self.assertFalse(failed, text)
+        client.tool("ask_claude", question="my part again", thread="parser")
+        client.tool("ask_claude", question="another model", thread="parser", model="opus")
+        shared, branch, again, other = self.calls()
+        self.assertEqual(self.flag(branch, "--resume"), self.flag(shared, "--session-id"))  # a copy of it
+        self.assertIn("--fork-session", branch["args"])
+        self.assertIn("[ping from worker thread parser, on its own branch | workdir", branch["prompt"])
+        self.assertNotIn("on its own branch", shared["prompt"])
+        self.assertEqual(self.flag(again, "--resume"), self.flag(branch, "--session-id"))  # it keeps its branch
+        self.assertNotIn("--fork-session", again["args"])
+        self.assertNotIn("--resume", other["args"])  # each model has its own advisor and its own branches
+        status = self.cli("status").stdout
+        self.assertIn("session:  claude-fable-5-2  pings=1", status)  # the branch left it as it was
+        self.assertIn("branch:   parser of claude-fable-5-2  pings=2", status)
+        self.assertIn("branch:   parser of claude-opus-5-5  pings=1", status)
+
+    def test_branch_without_a_shared_advisor_starts_on_its_own(self):
+        client = self.client()
+        client.tool("ask_claude", question="first", thread="docs")
+        client.tool("ask_claude", question="second", thread="docs")
+        first, second = self.calls()
+        self.assertNotIn("--fork-session", first["args"])
+        self.assertEqual(self.flag(second, "--resume"), self.flag(first, "--session-id"))
+
+    def test_branch_starts_over_once_the_shared_advisor_was_asked_again(self):
+        client = self.client()
+        client.tool("ask_claude", question="the plan")
+        client.tool("ask_claude", question="my part", thread="parser")
+        client.tool("ask_claude", question="a decision for everyone")
+        client.tool("ask_claude", question="my part, later", thread="parser")
+        plan, first, _, later = self.calls()
+        self.assertIn("--fork-session", later["args"])  # a copy of what the shared advisor knows now
+        self.assertEqual(self.flag(later, "--resume"), self.flag(plan, "--session-id"))
+        self.assertNotEqual(self.flag(later, "--session-id"), self.flag(first, "--session-id"))
+        self.assertIn("on an earlier branch that you do not remember: threads/parser.md", later["prompt"])
+        self.assertNotIn("earlier branch", first["prompt"])
+        self.assertEqual(self.stored()["claude-fable-5-2/parser"]["pings"], 1)
+
+    def test_lost_branch_is_copied_again(self):
+        client = self.client()
+        client.tool("ask_claude", question="the plan")
+        client.tool("ask_claude", question="my part", thread="parser")
+        sessions = self.stored()
+        sessions["claude-fable-5-2/parser"]["session_id"] = "gone"
+        with open(os.path.join(self.env["PING_CLAUDE_HOME"], "test", "sessions.json"), "w") as f:
+            json.dump(sessions, f)
+        text, failed = client.tool("ask_claude", question="my part again", thread="parser")
+        self.assertFalse(failed, text)
+        plan, _, again = self.calls()
+        self.assertIn("--fork-session", again["args"])
+        self.assertEqual(self.flag(again, "--resume"), self.flag(plan, "--session-id"))
+
+    def test_branches_answer_side_by_side(self):
+        self.client().tool("ask_claude", question="the plan")
+        self.together((self.client(FAKE_SLEEP="1"), {"question": "one", "thread": "parser"}),
+                      (self.client(FAKE_SLEEP="1"), {"question": "two", "thread": "docs"}))
+        _, first, second = self.calls()
+        self.assertLess(second["start"], first["end"])  # both copy the shared advisor at the same time
+        self.together((self.client(FAKE_SLEEP="1"), {"question": "one again", "thread": "parser"}),
+                      (self.client(FAKE_SLEEP="1"), {"question": "everyone"}))
+        first, second = self.calls()[3:]
+        self.assertLess(second["start"], first["end"])  # a branch does not wait for the shared advisor
+        self.assertEqual(self.stored()["claude-fable-5-2"]["pings"], 2)  # nor lose what each of them stored
+        self.assertEqual(self.stored()["claude-fable-5-2/parser"]["pings"], 2)
+
+    def test_shared_advisor_is_copied_only_while_it_rests(self):
+        self.client().tool("ask_claude", question="the plan")
+        self.client().tool("ask_claude", question="the docs", thread="docs")
+        pid_file = os.path.join(self.tmp, "pid")
+        busy = self.client(FAKE_SLEEP="1.5", FAKE_PID=pid_file)
+        busy.tool("ask_claude", question="a decision for everyone", wait_seconds=0)
+        self.wait_for_pid(pid_file)
+        text, failed = self.client().tool("ask_claude", question="my part", thread="parser", wait_seconds=60)
+        self.assertFalse(failed, text)
+        _, _, decision, branch = self.calls()
+        self.assertGreaterEqual(branch["start"], decision["end"])
+        self.assertIn("- docs: 1 ping", decision["prompt"])
+        self.assertNotIn("- docs:", branch["prompt"])  # what it copies was told while it waited
+        self.assertEqual(self.stored()["claude-fable-5-2/parser"]["base_pings"], 2)  # it knows the decision
+
+    def test_advisor_is_told_what_other_branches_asked_and_where_to_read_it(self):
+        client = self.client()
+        client.tool("ask_claude", question="Is the token type\nright?", context="I think so", thread="parser")
+        client.tool("ask_claude", question="Is the README right?", thread="docs")
+        client.tool("ask_claude", question="Is all of it done?")
+        client.tool("ask_claude", question="And the lexer?", thread="lexer")
+        parser, docs, shared, lexer = self.calls()
+        self.assertNotIn("Other threads asked you", parser["prompt"])
+        self.assertIn("- parser: 1 ping, the last one 0 min ago: Is the token type right? (threads/parser.md)",
+                      docs["prompt"])
+        self.assertNotIn("- docs:", docs["prompt"])  # a branch remembers its own pings
+        for name in ("parser", "docs"):
+            self.assertIn("- %s: 1 ping" % name, shared["prompt"])
+        self.assertNotIn("Other threads asked you", lexer["prompt"])  # the shared advisor it copies was told
+        client.tool("ask_claude", question="And the parser again?", thread="parser")
+        client.tool("ask_claude", question="And the docs again?", thread="docs")
+        client.tool("ask_claude", question="And the docs once more?", thread="docs")
+        parser, docs, more = self.calls()[4:]
+        self.assertIn("- lexer: 1 ping", parser["prompt"])
+        self.assertIn("- lexer: 1 ping", docs["prompt"])
+        self.assertIn("- parser: 1 ping", docs["prompt"])
+        self.assertNotIn("Other threads asked you", more["prompt"])  # told once, and not again
+        kept = os.path.join(shared["cwd"], "threads")  # inside the directory the advisor's file tools reach
+        with open(os.path.join(kept, "parser.md")) as f:
+            exchange = f.read()
+        self.assertIn("Question:\nIs the token type\nright?\n", exchange)
+        self.assertIn("Worker's context (unverified):\nI think so\n", exchange)
+        self.assertIn("Answer of claude-fable-5-2:\nFAKE ANSWER to: Is the token type\n", exchange)
+        self.assertEqual(self.cli("reset").returncode, 0)
+        self.assertEqual(os.listdir(kept), [])
+
+    def test_shell_ask_with_a_thread_uses_a_branch(self):
+        self.assertEqual(self.cli("ask", "the plan", PING_CLAUDE_THREAD="coordinator").returncode, 0)
+        run = self.cli("ask", "my part", "--thread", "@Parser worker")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("FAKE ANSWER to: my part", run.stdout)
+        plan, branch = self.calls()
+        self.assertNotIn("on its own branch", plan["prompt"])  # a label from the environment is only a label
+        self.assertIn("--fork-session", branch["args"])
+        self.assertIn("[ping from worker thread Parser-worker, on its own branch |", branch["prompt"])
+        self.assertIn("branch:   Parser-worker of claude-fable-5-2  pings=1", self.cli("status").stdout)
+        kept = os.path.join(self.env["PING_CLAUDE_HOME"], "test", "cwd", "threads")
+        self.assertEqual(os.listdir(kept), ["Parser-worker.md"])
+        self.assertEqual(self.cli("reset", "--model", "claude-fable-5-2").returncode, 0)
+        self.assertIn("(none yet)", self.cli("status").stdout)
+        self.assertEqual(os.listdir(kept), [])  # with what its branches had asked
+        run = self.cli("ask", "q", "--thread", "...")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("thread must be a name", run.stderr)
+
+    def test_state_directory_that_cannot_be_written_is_explained(self):
+        blocker = os.path.join(self.tmp, "file")
+        open(blocker, "w").close()
+        run = self.cli("ask", "q", PING_CLAUDE_HOME=os.path.join(blocker, "state"))
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("Cannot write the state directory", run.stderr)
+        self.assertIn("outside the sandbox", run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+        self.assertEqual(self.calls(), [])
 
     def test_write_capable_tools_are_refused(self):
         run = self.cli("serve", PING_CLAUDE_TOOLS="Read,Edit")
@@ -497,6 +672,129 @@ class PingClaudeTest(unittest.TestCase):
         self.assertTrue(failed)
         self.assertRegex(text, r"PING_CLAUDE_TIMEOUT.*pass session [0-9a-f-]{36}\.")
         self.assertGone(pid_file)
+
+    def test_stopped_subagent_takes_its_running_command_with_it(self):
+        pid_file, child = os.path.join(self.tmp, "pid"), os.path.join(self.tmp, "child")
+        started = time.time()
+        text, failed = self.subagent_client(
+            FAKE_SLEEP="30", FAKE_PID=pid_file, FAKE_COMMAND="ssh gpu-7 tail -f train.log",
+            FAKE_CHILD_PID=child, PING_CLAUDE_TIMEOUT="1").tool("run_subagent", task="watch", workdir=self.workdir)
+        self.assertTrue(failed)
+        self.assertIn("PING_CLAUDE_TIMEOUT", text)
+        self.assertLess(time.time() - started, 5)  # the command held our pipe: the job ended all the same
+        self.assertGone(pid_file)
+        self.assertGone(child)  # no ssh left behind on a dead connection
+
+    def test_terminated_server_takes_the_subagent_and_its_command_with_it(self):
+        pid_file, child = os.path.join(self.tmp, "pid"), os.path.join(self.tmp, "child")
+        client = self.subagent_client(FAKE_SLEEP="30", FAKE_PID=pid_file, FAKE_COMMAND="ssh gpu-7 make",
+                                      FAKE_CHILD_PID=child)
+        client.tool("run_subagent", task="build", workdir=self.workdir, wait_seconds=0)
+        self.wait_for_pid(child)
+        client.proc.send_signal(signal.SIGTERM)
+        self.assertEqual(client.proc.wait(timeout=10), 128 + signal.SIGTERM)
+        self.assertGone(pid_file)
+        self.assertGone(child)
+
+    def test_waiting_worker_hears_what_the_subagent_is_doing(self):
+        client = self.subagent_client(FAKE_SLEEP="2", FAKE_COMMAND="ssh gpu-7   'nvidia-smi'\n")
+        text, failed = client.tool("run_subagent", task="t", workdir=self.workdir, wait_seconds=1)
+        self.assertFalse(failed)
+        self.assertRegex(text, r"^The subagent is still working \(ticket \w+, \d+ s so far\)\. Its latest step, "
+                               r"\d+ s ago: running `ssh gpu-7 'nvidia-smi'`\. Call subagent_reply with this ticket")
+        self.assertIn("FAKE REPORT on: t", client.tool("subagent_reply", wait_seconds=30)[0])
+        text, _ = self.client(FAKE_SLEEP="2").tool("ask_claude", question="q", wait_seconds=1)
+        self.assertRegex(text, r"^Claude is still working \(ticket \w+, \d+ s so far\)\. Call claude_reply ")
+
+    def notes(self, path, count):
+        """The lines the PING_CLAUDE_NOTIFY command of a test has written, once there are enough."""
+        for _ in range(100):
+            try:
+                with open(path) as f:
+                    lines = f.read().splitlines()
+            except OSError:
+                lines = []
+            if len(lines) >= count:
+                return lines
+            time.sleep(0.05)
+        self.fail("PING_CLAUDE_NOTIFY wrote %r" % lines)
+
+    def test_lost_network_is_reported_at_once_and_so_is_its_return(self):
+        notes = os.path.join(self.tmp, "notes")
+        client = self.subagent_client(
+            FAKE_OFFLINE="2", FAKE_SLEEP="2", PING_CLAUDE_OFFLINE_AFTER="0",
+            PING_CLAUDE_NOTIFY='echo "$PING_CLAUDE_EVENT: $PING_CLAUDE_MESSAGE" >> "%s"' % notes)
+        text, failed = client.tool("run_subagent", task="t", workdir=self.workdir, wait_seconds=30)
+        self.assertFalse(failed)  # it did not sit out the 30 s: the subagent is still offline
+        self.assertRegex(text, r"^The subagent has lost its network connection \(ticket \w+, \d+ s so far\)\.")
+        self.assertIn("goes on by itself when the network is back, so do not start another subagent", text)
+        self.assertIn("Tell the user now. Call subagent_reply with this ticket", text)
+        text, failed = client.tool("subagent_reply", wait_seconds=30)
+        self.assertFalse(failed)
+        self.assertRegex(text, r"^The subagent is on the network again and goes on \(ticket \w+, \d+ s so far\)\. "
+                               r"Its latest step, 0 s ago: ran `echo back` \(exit code 0\)\. Tell the user now\.")
+        text, failed = client.tool("subagent_reply", wait_seconds=30)
+        self.assertFalse(failed, text)
+        self.assertIn("FAKE REPORT on: t", text)
+        self.assertEqual(self.notes(notes, 2), [
+            "offline: The subagent in %s lost its network connection and is waiting to reconnect." % self.workdir,
+            "online: The network is back. The subagent in %s goes on." % self.workdir])
+
+    def test_a_short_drop_of_the_network_is_not_reported(self):
+        notes = os.path.join(self.tmp, "notes")
+        client = self.subagent_client(
+            FAKE_OFFLINE="0.5", PING_CLAUDE_NOTIFY='echo "$PING_CLAUDE_EVENT" >> "%s"' % notes)
+        text, failed = client.tool("run_subagent", task="t", workdir=self.workdir, wait_seconds=30)
+        self.assertFalse(failed, text)
+        self.assertIn("FAKE REPORT on: t", text)  # the first answer is the report, not an alarm
+        self.assertFalse(os.path.exists(notes))
+        run = self.cli("serve", PING_CLAUDE_OFFLINE_AFTER="soon")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("PING_CLAUDE_OFFLINE_AFTER", run.stderr)
+
+    def test_long_drop_shows_in_every_reply_until_the_subagent_is_stopped(self):
+        client = self.subagent_client(FAKE_OFFLINE="30", PING_CLAUDE_OFFLINE_AFTER="0", PING_CLAUDE_TIMEOUT="3")
+        text, _ = client.tool("run_subagent", task="t", workdir=self.workdir, wait_seconds=30)
+        self.assertIn("has lost its network connection", text)
+        text, failed = client.tool("subagent_reply", wait_seconds=1)  # no news this time: the plain reply
+        self.assertFalse(failed)
+        self.assertRegex(text, r"^The subagent is still working \(ticket \w+, \d+ s so far\)\. It has had no "
+                               r"network connection for \d+ s\.")
+        self.assertNotIn("Tell the user now", text)
+        text, failed = client.tool("subagent_reply", wait_seconds=30)
+        self.assertTrue(failed)
+        self.assertRegex(text, r"PING_CLAUDE_TIMEOUT and was stopped\. It had lost its network connection and was "
+                               r"waiting to reconnect\. What it changed so far is in the checkout\. To continue "
+                               r"it, pass session [0-9a-f-]{36}\.$")
+
+    def test_failed_subagent_names_its_session_and_the_lost_network(self):
+        notes = os.path.join(self.tmp, "notes")
+        gone = "stream disconnected before completion: Connection failed: error sending request"
+        text, failed = self.subagent_client(
+            FAKE_FAIL=gone, PING_CLAUDE_NOTIFY='echo "$PING_CLAUDE_EVENT: $PING_CLAUDE_MESSAGE" >> "%s"' % notes,
+        ).tool("run_subagent", task="t", workdir=self.workdir)
+        self.assertTrue(failed)
+        self.assertRegex(text, r"^The subagent could not finish: %s This looks like a lost network connection\. "
+                               r"Tell the user so, and try again when the network is back\. What it changed so far "
+                               r"is in the checkout\. To continue it, pass session [0-9a-f-]{36}\.$" % re.escape(gone))
+        note, = self.notes(notes, 1)
+        self.assertTrue(note.startswith("failed: The subagent could not finish in %s: %s" % (self.workdir, gone)))
+        text, _ = self.subagent_client(FAKE_FAIL="The task file is missing.").tool(
+            "run_subagent", task="t", workdir=self.workdir)
+        self.assertNotIn("network", text)
+        self.assertRegex(text, r"is missing\. What it changed so far is in the checkout\. To continue it, pass session")
+        text, _ = self.subagent_client(FAKE_STDERR="error sending request: Connection reset by peer").tool(
+            "run_subagent", task="t", workdir=self.workdir)  # no event names it: only stderr does
+        self.assertIn("Connection reset by peer This looks like a lost network connection.", text)
+
+    def test_notify_command_cannot_be_steered_by_the_text_of_a_job(self):
+        notes, planted = os.path.join(self.tmp, "notes"), os.path.join(self.tmp, "planted")
+        self.subagent_client(
+            FAKE_FAIL='oops"; touch "%s"; echo "$(touch %s)`touch %s`' % (planted, planted, planted),
+            PING_CLAUDE_NOTIFY='echo "$PING_CLAUDE_MESSAGE" >> "%s"' % notes,
+        ).tool("run_subagent", task="t", workdir=self.workdir)
+        self.assertIn("touch", self.notes(notes, 1)[0])  # the text arrived as text
+        self.assertFalse(os.path.exists(planted))  # and was not run
 
     @unittest.skipUnless(shutil.which("git"), "git is not installed")
     def test_uncommitted_changes_are_attached_without_the_worker(self):

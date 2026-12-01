@@ -28,7 +28,7 @@ that the worker hands tasks to. That part is optional and off by default.
 | Rule | How it is enforced |
 |---|---|
 | Claude cannot write code | Hard. The advisor starts with `--tools "Read,Grep,Glob"`, so no edit or shell tool exists in its session. `ping-claude` refuses to start if you configure a tool that can write or execute. The session also runs with `--restricted`: your Claude Code settings, hooks, plugins and skills are not loaded, and the file tools cannot read outside the worker's checkout. |
-| One advisor for all workers | Hard. Every ping to a model resumes that model's one Claude Code session, and a file lock makes concurrent pings take turns. Worktrees of one repository share an advisor; different repositories get different advisors, and so do different directories outside git. |
+| One advisor for all workers | Hard. Every ping to a model resumes that model's one Claude Code session, and a file lock makes concurrent pings take turns. Worktrees of one repository share an advisor; different repositories get different advisors, and so do different directories outside git. An agent that names its thread asks on a [branch](#branches) of that session instead: a copy that answers at the same time as the others. |
 | The worker pings Claude on its own at checkpoints | Soft. The checkpoints are in the server's MCP instructions, in the tool description and in the rules file. The worker model decides when one applies; nothing forces it. |
 | You never read Claude's output | By design. The advisor has no interface. Its answers go to the worker and to a local log file. |
 | Claude sees the uncommitted work | Hard. `ping-claude` runs `git status` and `git diff HEAD` in the worker's checkout and attaches the result to every ping, so it does not depend on the worker. |
@@ -130,8 +130,12 @@ below assume `ping-claude` is on your `PATH`.
 **Antigravity CLI (`agy`)**
 
 ```bash
-agy mcp add --env PING_CLAUDE_WAIT=300 ping-claude -- ping-claude
+agy mcp add --env PING_CLAUDE_WAIT=150 ping-claude -- ping-claude
 ```
+
+Antigravity ends every MCP tool call after 3 minutes, so keep `PING_CLAUDE_WAIT` below
+180. A call that waits longer comes back as Antigravity's own timeout error, not as the
+ticket.
 
 Antigravity asks before each MCP tool call. To approve the two tools once, add this to
 `~/.gemini/antigravity-cli/settings.json`. Headless runs (`agy -p`) need it, because
@@ -166,6 +170,11 @@ ping-claude ask "Is fetch_with_retry safe to call from async handlers?" \
   --context "I think it is fine as is, because three attempts is plenty."
 ```
 
+When several agents ask this way, give each its name with `--thread <name>`: it then asks
+on its own [branch](#branches). An agent that runs its commands in a sandbox must run
+this one outside it, because the command writes to its state directory and starts Claude
+Code.
+
 ### What has been tested
 
 | Client | Result |
@@ -175,6 +184,10 @@ ping-claude ask "Is fetch_with_retry safe to call from async handlers?" \
 | Pings without asking, Antigravity CLI with Gemini 4 Neon | One run: given a task that deletes files, with no mention of Claude, Neon pinged before it edited anything, changed its plan on the points Claude raised, and reported the exchange in its own words. |
 | Gemini CLI, Codex | Not tested yet. The commands above follow each CLI's `mcp add` help. |
 | Subagents: Antigravity CLI with Gemini 4 Neon, Codex 0.172.0 with GPT-6.2-Astra | Neon called `run_subagent`, the Astra subagent wrote the file, and Neon checked it. Called directly over MCP, a subagent was also continued by session and was refused a write next to the checkout. |
+| Long calls, Antigravity CLI 1.5.20 | A ping that waited 300 s was ended by Antigravity after 3 minutes. |
+| A network that drops, Codex 0.172.0, called directly over MCP | The network was cut for 90 s under a running subagent. The waiting call returned 20 s after the subagent noticed and named the loss, returned again when the subagent was back, and the task finished. A subagent that was stopped at the timeout left no command running. |
+| Branches, Claude Code 2.1.333 with Claude Haiku, called from a shell | Two named threads asked in the same second. Both answered from what the shared advisor had been told before. One of them then read the other's exchange from its file, and the next ping to the shared advisor named both threads. |
+| Swarms, Antigravity CLI 1.5.20 with Gemini 4 Carbon, headless | In four small swarms the coordinator had the MCP tools and no worker had them; the workers did have the rules file. A worker's `ping-claude ask` failed inside the terminal sandbox and worked outside it. A worker in a `share` workspace and one in the coordinator's checkout reached the same advisor. These runs used version 0.3.0: no swarm has been run with branches yet. |
 
 ## Use it
 
@@ -229,7 +242,7 @@ repository take turns. More checkpoints mean more waiting and more usage.
 
 | Tool | Purpose |
 |---|---|
-| `ask_claude(question, context?, paths?, workdir, model?, effort?, wait_seconds?)` | Ask. Blocks until Claude answers or the wait runs out; then it returns a ticket. |
+| `ask_claude(question, context?, paths?, workdir, thread?, model?, effort?, wait_seconds?)` | Ask. Blocks until Claude answers or the wait runs out; then it returns a ticket. With `thread`, the question goes to that thread's [branch](#branches). |
 | `claude_reply(ticket?, wait_seconds?)` | Keep waiting for an answer. Without a ticket it returns this thread's latest question. |
 
 A slow answer is never lost. If the wait runs out, or the client gives up on the call,
@@ -237,6 +250,71 @@ Claude keeps working and `claude_reply` collects the result. If the agent sessio
 during a question, the server stays until Claude has finished. If the server is
 terminated (`SIGTERM`), it stops Claude too, so no stray Claude process keeps writing to
 the session.
+
+### Branches
+
+One shared session is right for a few worker threads: each of them profits from what the
+others asked. It is wrong for many agents that work on one task at the same time, such as
+the members of a swarm. Their pings would wait in one line, and each agent's questions
+would fill the context of all the others.
+
+Such an agent names itself: `thread` in `ask_claude`, or `--thread` in the shell command.
+It then asks on its own branch of the advisor.
+
+- A branch starts as a copy of the shared session (`claude --resume <session>
+  --fork-session`), so it knows the code and the plan that the shared advisor knows. If
+  nobody has asked the shared advisor yet, the branch starts empty.
+- After that it hears only its own thread, and the shared session does not grow with what
+  the branches ask.
+- Branches answer at the same time. Only the copying waits until the shared advisor is
+  at rest.
+- Every ping lists what the other branches were asked since the shared advisor's last
+  ping, one line per thread, and names the files with the full exchanges. Claude reads
+  them when the question touches that thread's work. A ping to the shared advisor gets
+  the same list.
+- When the shared advisor is asked again, the branches are out of date. A thread's next
+  ping then starts a new branch from what the shared advisor knows by now, and Claude is
+  pointed to the file with that thread's earlier exchanges.
+
+So an orchestrator pings without a name, before it hands out the work and when the work
+is back, and its agents ping with their names in between. The last rule also keeps a name
+from carrying over: today's `verifier` does not continue the branch of yesterday's
+`verifier` once the shared advisor has been asked in between.
+
+A branch carries the whole shared session, and each of its pings reads it. Run
+`ping-claude reset` before a large task if the shared advisor's memory is old.
+
+### Antigravity swarms
+
+In a swarm (`/swarm`), the coordinator has the MCP tools and the workers do not
+(Antigravity CLI 1.5.20). The workers do read your rules file, so a rule that only names
+`ask_claude` sends them to a tool they do not have. The rules in
+[GEMINI.sample.md](GEMINI.sample.md) give a worker the shell command instead:
+
+```bash
+ping-claude ask "<question>" --context "<position and evidence>" --thread <its name in the swarm>
+```
+
+Antigravity's terminal sandbox does not let the command write its state directory, so
+the worker must run it outside the sandbox. To allow that once, add `"command(ping-claude)"`
+to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`. Every agent can then
+run `ping-claude` outside the sandbox without asking you. The quick setup adds the rule.
+
+With the sample rules:
+
+- The coordinator pings the shared advisor twice: on the split, before it adds workers,
+  and on the combined result.
+- A worker pings on its own branch, and only at the Doubt and Risk checkpoints.
+- Nobody posts Claude's answer on the swarm's board.
+
+Workers with a `share` or `branch` workspace work in git worktrees of your repository, so
+they reach the same advisor. Two things about their diffs:
+
+- A new workspace starts with the coordinator's uncommitted changes. The diff that goes
+  with a worker's ping shows those as well as the worker's own.
+- The diff is `git diff HEAD`. Once a worker has committed in its workspace, or once its
+  branch is merged into your checkout, the diff no longer shows that work. Claude can
+  still read the files, but is not shown what changed.
 
 ## Choose the model and effort
 
@@ -279,7 +357,7 @@ Subagents can write, so they are off until you turn them on where you register t
 server:
 
 ```bash
-agy mcp add --env PING_CLAUDE_WAIT=300 --env PING_CLAUDE_SUBAGENTS=on ping-claude -- ping-claude
+agy mcp add --env PING_CLAUDE_WAIT=150 --env PING_CLAUDE_SUBAGENTS=on ping-claude -- ping-claude
 ```
 
 For headless runs, also allow `mcp(ping-claude/run_subagent)` and
@@ -316,6 +394,7 @@ What holds, and how firmly:
 | Subagents stay out of each other's way | Not enforced. Two subagents in one checkout can overwrite each other's edits, and their builds and test runs can collide even when their files differ. The worker is told to give them separate files, and separate worktrees when they build or test. |
 | A subagent starts no subagents of its own | Hard for the usual case. If Codex has `ping-claude` among its own MCP servers, the copy inside a subagent gets `PING_CLAUDE_SUBAGENTS=off`. An `on` written into Codex's own MCP configuration would override that, so do not put one there. |
 | A subagent does not commit or push | Soft. It is told so in its prompt. |
+| A stopped subagent leaves no command running | Hard on macOS and Linux. When a subagent is stopped, by `PING_CLAUDE_TIMEOUT` or because the server is terminated, every process it started is stopped with it. A process that it detached on purpose, such as a daemon, is not found. |
 
 A subagent is your normal Codex: your `~/.codex/config.toml`, your `AGENTS.md` and the
 MCP servers of Codex all apply. `ping-claude` sets four things over that: the model
@@ -328,6 +407,42 @@ stopped; the error names the session, so the worker can continue it.
 If your agent has no MCP, it does not need `ping-claude` for this: it can run
 `codex exec -m gpt-6.2-astra -s workspace-write "<task>"` in a shell.
 
+### While a subagent runs, and when the network drops
+
+`ping-claude` reads the events of a subagent while it works, so the worker that waits is
+not left guessing:
+
+- Each "still working" reply names the subagent's latest step and how long ago it was,
+  for example ``running `make test` `` 240 s ago. A command that hangs shows up here.
+- Codex waits and reconnects by itself when the network drops. When a subagent has had no
+  network for `PING_CLAUDE_OFFLINE_AFTER` seconds (20 unless you change it), the waiting
+  call returns at once and says so. The worker is told to tell you, to keep waiting, and
+  not to start a second subagent for the task. A shorter drop is not reported.
+- When the subagent works again, the waiting call returns once more and says that the
+  network is back.
+- Every error of a subagent that had started names its session, so the worker can
+  continue it when the network is back. An error that looks like a lost connection says so.
+
+A ping needs no such watch: Claude Code retries by itself for about three minutes and
+then returns an error, and `ping-claude` adds that the network looks lost.
+
+To hear of it yourself, also when no agent is waiting, set `PING_CLAUDE_NOTIFY` to a
+command. `ping-claude` runs it in a shell when a subagent loses the network, when it is
+back, and when a ping or a subagent could not finish. The command finds the kind of event
+(`offline`, `online` or `failed`) in `PING_CLAUDE_EVENT` and one sentence for a person in
+`PING_CLAUDE_MESSAGE`. A script is the easiest value to pass, for example on macOS:
+
+```bash
+#!/bin/sh
+osascript -e 'display notification (system attribute "PING_CLAUDE_MESSAGE") with title "ping-claude"'
+```
+
+On Linux, `notify-send ping-claude "$PING_CLAUDE_MESSAGE"` does the same.
+
+The subagent's sandbox has no network access unless your Codex configuration turns it on
+(`network_access` under `[sandbox_workspace_write]`). So what a subagent can lose is its
+connection to its model; commands such as `ssh` do not get out in the first place.
+
 ## Configuration
 
 All settings are environment variables of the `ping-claude` process.
@@ -338,10 +453,10 @@ All settings are environment variables of the `ping-claude` process.
 | `PING_CLAUDE_EFFORT` | `xhigh` | Default reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. |
 | `PING_CLAUDE_TOOLS` | `Read,Grep,Glob` | Advisor tools. Only `Read`, `Grep`, `Glob`, `WebSearch` and `WebFetch` are accepted. The two web tools cannot change files, but a prompt injection in your code could use them to send code out in a URL. |
 | `PING_CLAUDE_PROACTIVE` | `on` | `on` tells the worker to ping Claude on its own at the checkpoints. `off` leaves pings to your request. |
-| `PING_CLAUDE_WAIT` | `50` | Seconds a tool call blocks before it returns a ticket. Raise it if your client allows long tool calls. |
+| `PING_CLAUDE_WAIT` | `50` | Seconds a tool call blocks before it returns a ticket. Raise it if your client allows long tool calls, and keep it below the client's own limit. |
 | `PING_CLAUDE_TIMEOUT` | `1800` | Seconds before one Claude call or one subagent run is abandoned. `0` means no limit. |
 | `PING_CLAUDE_SCOPE` | per repository, or per directory outside git | Name of the advisor to use. Set one value everywhere to share a single advisor across repositories. |
-| `PING_CLAUDE_THREAD` | random | Label for this worker thread in Claude's view. |
+| `PING_CLAUDE_THREAD` | random | Label for this worker thread in Claude's view. A label alone starts no [branch](#branches). |
 | `PING_CLAUDE_HOME` | `~/.local/state/ping-claude` | Where sessions and logs are kept. |
 | `PING_CLAUDE_BIN` | `claude` | Path of the Claude Code CLI. |
 | `PING_CLAUDE_SUBAGENTS` | `off` | `on` adds the two subagent tools. |
@@ -349,21 +464,26 @@ All settings are environment variables of the `ping-claude` process.
 | `PING_CLAUDE_SUBAGENT_EFFORT` | `medium` | Default subagent effort: `low`, `medium`, `high`, `xhigh`, `max` or `ultra`. |
 | `PING_CLAUDE_SUBAGENT_FAST` | `on` | Codex's fast mode for subagents: quicker, and more usage per answer. `off` leaves the speed to your Codex configuration. |
 | `PING_CLAUDE_CODEX_BIN` | `codex` | Path of the Codex CLI. |
+| `PING_CLAUDE_OFFLINE_AFTER` | `20` | Seconds a subagent may be without network before the worker is told. A shorter drop heals by itself. |
+| `PING_CLAUDE_NOTIFY` | not set | A shell command that tells you when a subagent loses the network, when it is back, and when a ping or a subagent could not finish. It gets `PING_CLAUDE_EVENT` and `PING_CLAUDE_MESSAGE`. |
 
 ## State and logs
 
 ```bash
-ping-claude status   # defaults and advisor sessions for the repository you are in
-ping-claude reset    # forget those sessions; the next ping starts a new one
-ping-claude reset --model opus   # forget only one model's session
+ping-claude status   # defaults, advisor sessions and branches for the repository you are in
+ping-claude reset    # forget those sessions and branches; the next ping starts a new one
+ping-claude reset --model opus   # forget only one model's session and its branches
 ```
 
-One session collects every ping, so it grows. Claude Code compacts it when it gets too
-long; reset it when the advisor's memory is no longer useful.
+One session collects every ping that names no thread, so it grows. Claude Code compacts
+it when it gets too long; reset it when the advisor's memory is no longer useful.
 
 Each repository has a directory under `PING_CLAUDE_HOME` with its session ids, one per
-model, and `log.jsonl`, which records every question and answer. That log is the only
-place where Claude's raw output is kept. The directory is readable by your user only.
+model and one per branch, and `log.jsonl`, which records every question and answer. Its
+folder `cwd/threads` has one file per named thread, with that thread's questions and
+answers for the other sessions of the advisor to read; each answer names the model that
+gave it, and a reset removes the files of the branches it forgets. These two are the only places
+where Claude's raw output is kept. The directory is readable by your user only.
 
 ## How it works
 
@@ -371,10 +491,13 @@ Each agent session starts its own `ping-claude` process. A ping does this:
 
 1. Find the advisor for the worker's repository (`git rev-parse --git-common-dir`, so
    all worktrees map to the same one). Outside git, the directory itself is the key.
-2. Take that advisor's file lock. Other pings wait here.
+2. Take that advisor's file lock. Other pings wait here. A ping that names its thread
+   takes the lock of its own branch instead.
 3. Run `claude -p --resume <session>` from a neutral directory, with the chosen model
    and effort, read-only tools, no MCP servers, no user settings or skills
    (`--restricted --disable-slash-commands`), and `--add-dir <the worker's checkout>`.
+   The first ping of a branch adds `--fork-session`, which copies the shared session. It
+   holds the shared advisor's lock together with other such pings while it does.
 4. Return the answer to the worker, followed by the overrule-and-rewrite rule.
 
 If the stored session no longer exists, the next ping starts a new one.

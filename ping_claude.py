@@ -5,7 +5,8 @@ A zero-dependency MCP server (stdio). Every agent session that loads it gets
 two tools, ask_claude and claude_reply. All sessions that work on the same
 repository share ONE persistent Claude Code session per advisor model,
 serialized by a file lock and started with read-only tools, so the advisor
-cannot change code.
+cannot change code. A thread that names itself asks on its own branch of that
+session instead: a copy that answers while other threads ask.
 
 With PING_CLAUDE_SUBAGENTS=on the server adds run_subagent and subagent_reply:
 the agent hands coding tasks to subagents, which the Codex CLI runs in a
@@ -33,7 +34,7 @@ THREAD_LOCKS = {}  # stands in for flock where there is none
 RUNNING = set()  # Claude and Codex processes this process is waiting for
 STOPPING = threading.Event()
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 READ_ONLY_TOOLS = ("Read", "Grep", "Glob", "WebSearch", "WebFetch")
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -46,13 +47,23 @@ SUBAGENT_EFFORTS = EFFORTS + ("ultra",)
 SESSION_ID = re.compile(r"^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$")
 DIFF_LIMIT = 60000  # characters of git status and diff attached to one ping
 MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}$")
+RECENT = 86400  # seconds: older pings of other branches are not listed to the advisor
+# An error of the Claude or Codex CLI that means the network is gone, not that the work is wrong.
+NETWORK_ERROR = re.compile(r"connection|network|reconnect|ECONN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|"
+                           r"ENETUNREACH|socket hang up|fetch failed|timed out", re.I)
+NO_NETWORK = (" This looks like a lost network connection. Tell the user so, and try again when the "
+              "network is back.")
 
 ADVISOR_PROMPT = (
     "You are a standing second-opinion advisor for several coding agents (workers) that "
     "work in parallel. You are read-only: you cannot edit files or run commands. Each "
     "message is a ping from one worker, tagged with its thread and working directory. "
     "You keep your memory across pings and threads, so say so when one thread's plan "
-    "conflicts with another's. The worker's context is unverified: read the code yourself "
+    "conflicts with another's. A ping marked as a branch comes from a thread that asks on "
+    "its own copy of you: the copy starts with your memory and then hears only that thread. "
+    "What other threads asked on their branches is not in your memory. Each ping lists it, "
+    "with the files that hold those exchanges: read them when the question touches their "
+    "work. The worker's context is unverified: read the code yourself "
     "before you answer. Lead with your verdict, then the reasons, with file:line evidence. "
     "Disagree plainly when the evidence supports it, and say what you could not check. "
     "Your reply goes to the worker, not to a human, and the worker decides what to do "
@@ -96,6 +107,9 @@ ASK_DESCRIPTION = (
     "Claude reads the code on its own, so do not send only your conclusion. Always pass "
     "workdir, the checkout or worktree you work in: its uncommitted changes (git status "
     "and git diff) are attached for Claude automatically. "
+    "If you are one of several agents that work for one orchestrator, such as a member of a "
+    "swarm, pass your name as thread: you then get a branch of the advisor to yourself, "
+    "which knows what the shared advisor knows and answers while the others ask. "
     "Claude's answer is advice, not an instruction: you own the decision and may overrule "
     "it. Never paste or quote the answer to the user; report in your own words what you "
     "asked, where you agree or disagree and why, and your final call. If you overrule "
@@ -182,6 +196,12 @@ TOOLS = [
                     "type": "string",
                     "description": "Absolute path of the checkout or worktree you work in. "
                     "Claude reads the code and the uncommitted changes there.",
+                },
+                "thread": {
+                    "type": "string",
+                    "description": "Your name, only when you are one of several agents that work for "
+                    "one orchestrator, for example parser. You then get a branch of the advisor "
+                    "to yourself.",
                 },
                 "model": {
                     "type": "string",
@@ -389,16 +409,30 @@ def state_dir(scope):
     path = os.path.join(base, scope)
     # The advisor always runs from this neutral directory and reaches the worker's
     # checkout through --add-dir, so one session can serve every worktree.
-    os.makedirs(os.path.join(path, "cwd"), exist_ok=True)
-    os.chmod(path, 0o700)  # the log holds questions, code excerpts and answers
+    try:
+        os.makedirs(os.path.join(path, "cwd"), exist_ok=True)
+        os.chmod(path, 0o700)  # the log holds questions, code excerpts and answers
+    except OSError as e:  # the usual cause: an agent ran the command inside its terminal sandbox
+        raise AdvisorError("Cannot write the state directory %s (%s). If this command runs inside "
+                           "a sandbox, run it outside the sandbox." % (path, e))
     return path
 
 
-class FileLock:
-    """Exclusive lock shared by every ping-claude process and thread on this machine."""
+def thread_name(given):
+    """The name a thread gives itself, made safe for a file name."""
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(given)).strip("-.")[:40]
+    if not name:
+        raise AdvisorError("thread must be a name with a letter or a digit in it (got %r)" % (given,))
+    return name
 
-    def __init__(self, path):
+
+class FileLock:
+    """Lock shared by every ping-claude process and thread on this machine. It is exclusive,
+    unless every holder asks for a shared one: those hold it together and keep exclusive ones out."""
+
+    def __init__(self, path, shared=False):
         self.path = path
+        self.shared = shared  # without flock it is exclusive all the same
         self.handle = None
 
     def __enter__(self):
@@ -410,7 +444,7 @@ class FileLock:
         while True:
             if fcntl:
                 try:
-                    fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(self.handle, (fcntl.LOCK_SH if self.shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
                     return self
                 except BlockingIOError:
                     time.sleep(0.1)
@@ -430,7 +464,7 @@ class FileLock:
 
 
 def read_sessions(home):
-    """The advisor sessions of one repository: one per model."""
+    """The advisor sessions of one repository: one per model, and one per branch of it."""
     try:
         with open(os.path.join(home, "sessions.json")) as f:
             sessions = json.load(f)
@@ -448,16 +482,129 @@ def write_sessions(home, sessions):
     os.replace(path + ".tmp", path)  # never leaves a half-written file behind
 
 
+def append(path, text):
+    """Add to a file in one write call, so that what parallel pings write does not mix."""
+    handle = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(handle, text.encode("utf-8"))
+    finally:
+        os.close(handle)
+
+
+def branch_file(home, thread):
+    """Where a branch's questions and answers are kept for the advisor's other sessions to read.
+    It is inside the directory the advisor runs in, so its file tools reach it."""
+    return os.path.join(home, "cwd", "threads", thread + ".md")
+
+
+def other_branches(home, thread, since, new):
+    """Lines for a ping about what this session of the advisor has not seen: the pings of other
+    threads on their own branches since the shared advisor was last asked."""
+    since, asked = max(since, time.time() - RECENT), {}
+    try:
+        with open(os.path.join(home, "log.jsonl"), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    ping = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ping, dict) and ping.get("branch") and "answer" in ping \
+                        and ping.get("thread") != thread and isinstance(ping.get("ts"), (int, float)) \
+                        and ping["ts"] + (ping.get("seconds") or 0) > since:  # answered after that
+                    name = str(ping.get("thread"))
+                    asked[name] = (asked.get(name, (0,))[0] + 1, ping["ts"], str(ping.get("question")))
+    except OSError:
+        pass
+    lines = []
+    if asked:
+        lines += ["", "Other threads asked you on their own branches, which you have not seen "
+                  "(collected by ping-claude):"]
+        for name, (count, ts, question) in sorted(asked.items(), key=lambda item: -item[1][1])[:20]:
+            lines.append("- %s: %d ping%s, the last one %d min ago: %s (threads/%s.md)" % (
+                name, count, "" if count == 1 else "s", (time.time() - ts) / 60,
+                " ".join(question.split())[:120], name))
+        lines.append("Each file holds that thread's questions and the answers it got, each with the model "
+                     "that gave it. The path is relative to your working directory. Read the file when "
+                     "this ping touches that thread's work.")
+    try:
+        earlier = new and time.time() - os.path.getmtime(branch_file(home, thread)) < RECENT
+    except OSError:
+        earlier = False
+    if earlier:  # a branch that starts over does not remember what its thread asked before
+        lines += ["", "This thread asked you before, on an earlier branch that you do not remember: "
+                  "threads/%s.md holds those exchanges." % thread]
+    return lines
+
+
+def family(pid):
+    """The processes that one process started, at any depth. Codex gives each command a process
+    group of its own, so a signal to Codex's group would not reach them."""
+    try:
+        listed = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="],
+                                capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):  # no ps, as on Windows: only the process itself is stopped
+        return []
+    children = {}
+    for line in listed.splitlines():
+        pair = line.split()
+        if len(pair) == 2 and pair[0].isdigit() and pair[1].isdigit():
+            children.setdefault(int(pair[1]), []).append(int(pair[0]))
+    found, todo = [], [pid]
+    while todo:
+        born = children.get(todo.pop(), [])
+        found += born
+        todo += born
+    return found
+
+
+def halt(proc, hard=False):
+    """Stop an agent CLI and everything it started. Without this a command that hangs, such as ssh
+    on a dead connection, runs on after its subagent was stopped."""
+    rest = family(proc.pid)  # looked up first: once the parent is gone they belong to nobody
+    if hard:
+        proc.kill()
+    else:
+        proc.terminate()
+    for pid in rest:
+        try:
+            os.kill(pid, signal.SIGKILL if hard else signal.SIGTERM)
+        except OSError:  # it ended by itself
+            pass
+
+
 def stop(signum, frame):
     """The agent session is shutting us down: take Claude along, or it would run on unlocked."""
+    for name in ("SIGTERM", "SIGHUP"):  # a second signal must not cut this short
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), signal.SIG_IGN)
     STOPPING.set()
     for proc in list(RUNNING):
-        proc.terminate()
+        if proc.poll() is None:
+            halt(proc)
     raise SystemExit(128 + signum)
 
 
-def run_cli(cmd, prompt, cwd, name, env=None):
-    """Run one agent CLI to its end: exit code, stdout, stderr. The code is None after a timeout."""
+def notify(event, message):
+    """Run the user's PING_CLAUDE_NOTIFY command, so that a person hears of a lost network or a
+    failed job even when no agent is waiting. The text goes in by environment, never by the shell."""
+    command = os.environ.get("PING_CLAUDE_NOTIFY")
+    if not command:
+        return
+
+    def run():
+        try:
+            subprocess.run(command, shell=True, timeout=60, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           env=dict(os.environ, PING_CLAUDE_EVENT=event, PING_CLAUDE_MESSAGE=message))
+        except (OSError, subprocess.SubprocessError):
+            pass  # a broken notifier must not break the job
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def run_cli(cmd, prompt, cwd, name, env=None, on_line=None):
+    """Run one agent CLI to its end: exit code, stdout, stderr. The code is None after a timeout.
+    on_line gets every line of stdout as soon as the CLI prints it."""
     if STOPPING.is_set():
         raise AdvisorError("ping-claude is shutting down.")
     try:
@@ -468,18 +615,48 @@ def run_cli(cmd, prompt, cwd, name, env=None):
     except FileNotFoundError:
         raise AdvisorError("%s CLI not found (%s). Install it and sign in." % (name, cmd[0]))
     RUNNING.add(proc)
+    out, err = [], []
+
+    def feed():
+        try:
+            proc.stdin.write(prompt)
+        except (OSError, ValueError):  # it ended before it read the prompt
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+
+    def read(pipe, lines, seen):
+        for line in pipe:
+            lines.append(line)
+            try:
+                if seen:
+                    seen(line)
+            except Exception:  # a fault in the listener must not end the reading: the CLI would block
+                pass
+
+    # Threads, so that the timeout holds whatever the CLI does with its three pipes.
+    readers = [threading.Thread(target=read, args=(proc.stdout, out, on_line), daemon=True),
+               threading.Thread(target=read, args=(proc.stderr, err, None), daemon=True)]
+    for thread in readers + [threading.Thread(target=feed, daemon=True)]:
+        thread.start()
     try:
-        stdout, stderr = proc.communicate(prompt, timeout=seconds("TIMEOUT", "1800") or None)
+        code = proc.wait(timeout=seconds("TIMEOUT", "1800") or None)
     except subprocess.TimeoutExpired:
-        proc.kill()
-        stdout, stderr = proc.communicate()
-        return None, stdout, stderr
+        halt(proc, hard=True)
+        proc.wait()
+        code = None
     finally:
         RUNNING.discard(proc)
-    return proc.returncode, stdout, stderr
+    for thread in readers:
+        thread.join(5)  # a stray process that still holds a pipe must not hold the job
+    return code, "".join(out), "".join(err)
 
 
-def run_claude(prompt, workdir, home, model, effort, session_flag, session_id):
+def run_claude(prompt, workdir, home, model, effort, *session):
+    """One turn of the advisor. session says which one: the flags that resume, start or branch it."""
     cmd = [
         env("BIN", "claude"), "-p",
         "--model", model,
@@ -492,9 +669,7 @@ def run_claude(prompt, workdir, home, model, effort, session_flag, session_id):
         "--disable-slash-commands",
         "--add-dir", workdir,
         "--append-system-prompt", ADVISOR_PROMPT,
-        session_flag, session_id,
-        "--output-format", "json",
-    ]
+    ] + list(session) + ["--output-format", "json"]
     code, stdout, stderr = run_cli(cmd, prompt, os.path.join(home, "cwd"), "Claude Code")
     if code is None:
         raise AdvisorError("Claude did not answer within PING_CLAUDE_TIMEOUT.")
@@ -506,8 +681,8 @@ def run_claude(prompt, workdir, home, model, effort, session_flag, session_id):
         data = {}
     if code != 0 or data.get("is_error") or not isinstance(data.get("result"), str) \
             or not data["result"]:
-        detail = data.get("result") or stderr.strip() or stdout.strip() or "no output"
-        raise AdvisorError(str(detail)[-2000:])
+        detail = str(data.get("result") or stderr.strip() or stdout.strip() or "no output")[-2000:]
+        raise AdvisorError(detail + (NO_NETWORK if NETWORK_ERROR.search(detail) else ""))
     # Claude Code may also bill a small helper model. The advisor is the entry that carries
     # the requested name ("fable" in "claude-fable-5-2"), else the one that wrote the most.
     usage = data.get("modelUsage")
@@ -518,14 +693,17 @@ def run_claude(prompt, workdir, home, model, effort, session_flag, session_id):
     return {"answer": data["result"], "model": answered_by, "effort": effort}
 
 
-def ask(question, workdir, thread, context="", paths=(), model=None, effort=None):
-    """Send one ping to the repository's advisor and return its reply: answer, model, effort."""
+def ask(question, workdir, thread, context="", paths=(), model=None, effort=None, branch=False):
+    """Send one ping to the repository's advisor and return its reply: answer, model, effort.
+    With branch, the thread asks on its own branch of the advisor, not in the shared session."""
     model, effort = advisor_model(model), advisor_effort(effort)
+    thread = thread_name(thread) if branch else thread
     workdir = os.path.realpath(workdir)
     if not os.path.isdir(workdir):
         raise AdvisorError("workdir is not a directory: %s" % workdir)
     home = state_dir(repo_scope(workdir))
-    parts = ["[ping from worker thread %s | workdir %s]" % (thread, workdir), "", "Question:", question.strip()]
+    parts = ["[ping from worker thread %s%s | workdir %s]" % (
+        thread, ", on its own branch" if branch else "", workdir), "", "Question:", question.strip()]
     if context and context.strip():
         parts += ["", "Worker's context (unverified; check it against the code):", context.strip()]
     if paths:  # Claude runs in a neutral directory, so relative paths are anchored here
@@ -535,40 +713,81 @@ def ask(question, workdir, thread, context="", paths=(), model=None, effort=None
     if changes:
         parts += ["", "Uncommitted changes in the worker's checkout (collected by ping-claude, "
                   "not by the worker):", changes]
-    prompt = "\n".join(parts)
-
     started = time.time()
     record = {"ts": started, "thread": thread, "workdir": workdir, "model": model, "effort": effort,
               "question": question, "context": context}
-    with FileLock(os.path.join(home, "lock")):
-        sessions = read_sessions(home)
-        # Each model is its own advisor, with its own memory. An alias such as "fable"
-        # points at the full model name it resolved to, so both reach the same advisor.
-        key = sessions.get(model, {}).get("alias_of") or model
-        session = sessions.get(key) or {}
-        session_id = session.get("session_id")
+    if branch:
+        record["branch"] = True
+    # The shared advisor has one lock, and each branch has its own: a branch answers while the
+    # shared advisor and the other branches are busy.
+    shared = os.path.join(home, "lock")
+    with FileLock(os.path.join(home, "thread.%s.lock" % thread) if branch else shared):
         try:
-            reply = None
+            sessions = read_sessions(home)
+            # Each model is its own advisor, with its own memory. An alias such as "fable"
+            # points at the full model name it resolved to, so both reach the same advisor.
+            key = sessions.get(model, {}).get("alias_of") or model
+            main = sessions.get(key) or {}
+            base = (main.get("session_id"), main.get("pings", 0))  # what a branch is a copy of
+            slot = "%s/%s" % (key, thread) if branch else key
+            session = sessions.get(slot) or {}
+            if branch and (session.get("base"), session.get("base_pings")) != base:
+                session = {}  # the shared advisor was asked since: branch again, from what it knows now
+
+            def prompt():
+                """The ping, with what the session that answers it has not been told about other
+                branches: a copy knows what the shared advisor was told, and then what it was told."""
+                return "\n".join(parts + other_branches(
+                    home, thread if branch else None,
+                    max(main.get("asked") or 0, session.get("asked") or 0), branch and not session))
+
+            reply, session_id = None, session.get("session_id")
             if session_id:
                 try:
-                    reply = run_claude(prompt, workdir, home, model, effort, "--resume", session_id)
+                    reply = run_claude(prompt(), workdir, home, model, effort, "--resume", session_id)
                 except AdvisorError as e:
                     if "No conversation found" not in str(e):
                         raise
                     session = {}  # the stored session is gone; start a new one
+            if reply is None and branch and base[0]:
+                # The shared advisor must be at rest while it is copied. Branches copy it together.
+                with FileLock(shared, shared=True):
+                    main = read_sessions(home).get(key) or {}  # it may have been asked while we waited
+                    base = (main.get("session_id"), main.get("pings", 0))
+                    if base[0]:
+                        session_id = str(uuid.uuid4())
+                        try:
+                            reply = run_claude(prompt(), workdir, home, model, effort, "--resume", base[0],
+                                               "--fork-session", "--session-id", session_id)
+                        except AdvisorError as e:
+                            if "No conversation found" not in str(e):
+                                raise
             if reply is None:
                 session_id = str(uuid.uuid4())
-                reply = run_claude(prompt, workdir, home, model, effort, "--session-id", session_id)
-            if key == model and reply["model"] != model:  # first ping under this name
-                key = reply["model"]
-                sessions[model] = {"alias_of": key}
-                known = sessions.get(key) or {}
-                if known.get("session_id"):  # the advisor already exists under its full name
-                    session, session_id = known, known["session_id"]
-            sessions[key] = {"session_id": session_id, "pings": session.get("pings", 0) + 1,
-                             "updated": time.time()}
-            write_sessions(home, sessions)
+                reply = run_claude(prompt(), workdir, home, model, effort, "--session-id", session_id)
+            with FileLock(os.path.join(home, "sessions.lock")):  # other pings store theirs meanwhile
+                sessions = read_sessions(home)
+                if key == model and reply["model"] != model:  # first ping under this name
+                    key = reply["model"]
+                    sessions[model] = {"alias_of": key}
+                    slot = "%s/%s" % (key, thread) if branch else key
+                    known = sessions.get(slot) or {}
+                    if known.get("session_id"):  # the advisor already exists under its full name
+                        session, session_id = known, known["session_id"]
+                        base = (known.get("base"), known.get("base_pings"))
+                # asked: since when this session has not been told what the branches were asked
+                sessions[slot] = {"session_id": session_id, "pings": session.get("pings", 0) + 1,
+                                  "updated": time.time(), "asked": started}
+                if branch:
+                    sessions[slot].update(model=key, thread=thread, base=base[0], base_pings=base[1])
+                write_sessions(home, sessions)
             record["answer"], record["answered_by"] = reply["answer"], reply["model"]
+            if branch:
+                os.makedirs(os.path.dirname(branch_file(home, thread)), exist_ok=True)
+                append(branch_file(home, thread), "## %s | workdir %s\n\nQuestion:\n%s\n\n%sAnswer of %s:\n%s\n\n" % (
+                    time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(started)), workdir, question.strip(),
+                    "Worker's context (unverified):\n%s\n\n" % context.strip() if context and context.strip() else "",
+                    reply["model"], reply["answer"].strip()))
             return reply
         except AdvisorError as e:
             record["error"] = str(e)
@@ -578,8 +797,7 @@ def ask(question, workdir, thread, context="", paths=(), model=None, effort=None
             raise
         finally:
             record["seconds"] = round(time.time() - started, 1)
-            with open(os.path.join(home, "log.jsonl"), "a") as f:
-                f.write(json.dumps(record) + "\n")
+            append(os.path.join(home, "log.jsonl"), json.dumps(record) + "\n")
 
 
 def wrap(reply):
@@ -587,8 +805,23 @@ def wrap(reply):
         reply["model"], reply["effort"], reply["answer"].strip(), CONTRACT)
 
 
-def delegate(task, workdir, session=None, model=None, effort=None):
-    """Run one subagent turn with the Codex CLI and return its report, session, model and effort."""
+def activity(kind, item):
+    """One Codex event in a few words: what the subagent is doing."""
+    what = str(item.get("type") or "")
+    text = " ".join(str(item.get("command" if what == "command_execution" else "text") or "").split())
+    text = text[:160] + ("..." if len(text) > 160 else "")
+    if what == "command_execution":
+        if kind == "item.started":
+            return "running `%s`" % text
+        return "ran `%s` (exit code %s)" % (text, item.get("exit_code"))
+    if what == "agent_message":
+        return 'said "%s"' % text
+    return what.replace("_", " ") or "working"
+
+
+def delegate(task, workdir, session=None, model=None, effort=None, watch=None):
+    """Run one subagent turn with the Codex CLI and return its report, session, model and effort.
+    watch(note, offline) is called while it runs: with its latest step, or when it loses the network."""
     model, effort, fast = subagent_settings(model, effort)
     workdir = os.path.realpath(workdir)
     if not os.path.isdir(workdir):
@@ -607,32 +840,49 @@ def delegate(task, workdir, session=None, model=None, effort=None):
     prompt = task.strip() if session else "%s\n\nTask:\n%s" % (SUBAGENT_PROMPT, task.strip())
     # If Codex has ping-claude among its own MCP servers, that copy must not hand out
     # subagents again: a subagent does not start subagents.
-    code, stdout, stderr = run_cli(cmd, prompt, workdir, "Codex",
-                                   dict(os.environ, PING_CLAUDE_SUBAGENTS="off"))
+    got = {"session": session, "report": "", "error": "", "offline": ""}
 
-    report = error = ""
-    for line in stdout.splitlines():  # one JSON event per line; the last agent message is the report
+    def seen(line):  # one JSON event per line, read as it arrives; the last agent message is the report
         try:
             event = json.loads(line)
         except ValueError:
-            continue
+            return
         if not isinstance(event, dict):
-            continue
+            return
         kind, item = event.get("type"), event.get("item")
+        item = item if isinstance(item, dict) else {}
         if kind == "thread.started":
-            session = str(event.get("thread_id") or session)
-        elif kind == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
-            report = str(item.get("text") or report)
+            got["session"] = str(event.get("thread_id") or got["session"])
         elif kind == "turn.failed" and isinstance(event.get("error"), dict):
-            error = str(event["error"].get("message") or error)
+            got["error"] = str(event["error"].get("message") or got["error"])
+        elif kind == "error" and "reconnecting" in str(event.get("message")).lower():
+            got["offline"] = str(event["message"])  # Codex lost the network and keeps trying
+            if watch:
+                watch(None, True)
         elif kind == "error":
-            error = str(event.get("message") or error)
+            got["error"] = str(event.get("message") or got["error"])
+        elif kind in ("item.started", "item.completed") and item.get("type") not in (None, "error"):
+            if kind == "item.completed" and item.get("type") == "agent_message":
+                got["report"] = str(item.get("text") or got["report"])
+            got["offline"] = ""  # it works again, so the network is back
+            if watch:
+                watch(activity(kind, item), False)
+
+    code, _, stderr = run_cli(cmd, prompt, workdir, "Codex",
+                              dict(os.environ, PING_CLAUDE_SUBAGENTS="off"), seen)
+    session, report, error = got["session"], got["report"], got["error"] or got["offline"]
+    # A subagent that stops half-way is not lost: its changes are on disk and its session can go on.
+    resume = " To continue it, pass session %s." % session if session else ""
     if code is None:
         raise AdvisorError(
-            "The subagent did not finish within PING_CLAUDE_TIMEOUT and was stopped. What it changed "
-            "so far is in the checkout.%s" % (" To continue it, pass session %s." % session if session else ""))
+            "The subagent did not finish within PING_CLAUDE_TIMEOUT and was stopped.%s What it changed "
+            "so far is in the checkout.%s" % (
+                " It had lost its network connection and was waiting to reconnect." if got["offline"] else "",
+                resume))
     if code != 0 or not report:
-        raise AdvisorError((error or stderr.strip() or "no output")[-2000:])
+        reason = (error or stderr.strip() or "no output")[-2000:]
+        raise AdvisorError(reason + (NO_NETWORK if NETWORK_ERROR.search(reason) else "") + (
+            " What it changed so far is in the checkout." + resume if session else ""))
     return {"report": report, "session": session, "model": model, "effort": effort}
 
 
@@ -643,13 +893,77 @@ def wrap_report(result):
 
 
 class Job:
-    def __init__(self, who):
+    def __init__(self, who, where=""):
         self.who = who  # "Claude" or "The subagent"
+        self.where = where  # its workdir, for the person who reads a notification
         self.ticket = uuid.uuid4().hex[:8]
         self.started = time.time()
         self.done = threading.Event()
         self.answer = None
         self.error = None
+        # What a subagent is doing, as its events say while it runs.
+        self.changed = threading.Condition()
+        self.note = ""  # its latest step
+        self.noted = self.started
+        self.offline = None  # since when it has had no network
+        self.told = False  # this drop has lasted long enough to be reported
+        self.news = False  # the network went or came back, and no waiting call has said so yet
+
+    def see(self, note, offline):
+        """One event of the running subagent: its latest step, or that it lost the network."""
+        with self.changed:
+            now = time.time()
+            if offline:
+                if self.offline is None:  # a short drop heals by itself: report it only if it lasts
+                    self.offline = now
+                    alarm = threading.Timer(seconds("OFFLINE_AFTER", "20"), self.alarm, [now])
+                    alarm.daemon = True
+                    alarm.start()
+                return
+            back, self.offline, self.told = self.told, None, False
+            self.note, self.noted = note, now
+            if back:
+                self.news = True
+                self.changed.notify_all()
+        if back:
+            notify("online", "The network is back. The subagent in %s goes on." % self.where)
+
+    def alarm(self, since):
+        """The network has been gone for too long to be a short drop: wake the waiting call."""
+        with self.changed:
+            if self.offline != since or self.done.is_set():
+                return  # it came back in time
+            self.told = self.news = True
+            self.changed.notify_all()
+        notify("offline", "The subagent in %s lost its network connection and is waiting to reconnect."
+               % self.where)
+
+    def finish(self):
+        with self.changed:
+            self.done.set()
+            self.changed.notify_all()
+        if self.error:
+            notify("failed", "%s could not finish in %s: %s" % (self.who, self.where, self.error[:500]))
+
+    def wait(self, limit):
+        """Block until the job ends, the network state changes, or the limit runs out.
+        Returns what to tell the worker about a job that still runs, else None."""
+        with self.changed:
+            self.changed.wait_for(lambda: self.done.is_set() or self.news, limit)
+            news, self.news = self.news, False
+            if self.done.is_set():
+                return None
+            now = time.time()
+            if self.offline is None:
+                state = "is on the network again and goes on" if news else "is still working"
+                detail = " Its latest step, %d s ago: %s." % (now - self.noted, self.note) if self.note else ""
+            else:
+                state = "has lost its network connection" if news else "is still working"
+                detail = (" It has had no network connection for %d s. It is waiting to reconnect and goes "
+                          "on by itself when the network is back, so do not start another subagent for "
+                          "this task." % (now - self.offline))
+            return "%s %s (ticket %s, %d s so far).%s%s" % (
+                self.who, state, self.ticket, now - self.started, detail, " Tell the user now." if news else "")
 
 
 class Server:
@@ -719,7 +1033,7 @@ class Server:
             need, who, waiter = STARTS[name]
             if not isinstance(args.get(need), str) or not args[need].strip():
                 return "%s needs a non-empty %s." % (name, need), True
-            job = Job(who)
+            job = Job(who, str(args.get("workdir") or os.getcwd()))
             self.jobs[job.ticket] = self.last[waiter] = job
             # Not a daemon thread: if the agent session ends mid-question, this process
             # stays alive until Claude finishes, so the session lock is never dropped early.
@@ -736,13 +1050,11 @@ class Server:
         wait = args.get("wait_seconds")
         if not isinstance(wait, int) or isinstance(wait, bool) or wait < 0:
             wait = seconds("WAIT", "50")
-        if not job.done.wait(wait):
+        running = job.wait(wait)
+        if running:
             waiter = "claude_reply" if job.who == "Claude" else "subagent_reply"
-            return (
-                "%s is still working (ticket %s, %d s so far). Call %s with this ticket to keep "
-                "waiting. Do not guess the result."
-                % (job.who, job.ticket, time.time() - job.started, waiter)
-            ), False
+            return "%s Call %s with this ticket to keep waiting. Do not guess the result." % (
+                running, waiter), False
         if job.error:
             return "%s could not finish: %s" % (job.who, job.error), True
         return job.answer, False
@@ -751,17 +1063,19 @@ class Server:
         workdir = args.get("workdir") or os.getcwd()
         try:
             if name == "ask_claude":
+                named = args.get("thread")  # a thread that names itself asks on its own branch
                 job.answer = wrap(ask(
-                    args["question"], workdir, self.thread, args.get("context") or "",
-                    args.get("paths") or (), args.get("model"), args.get("effort"),
+                    args["question"], workdir, named or self.thread, args.get("context") or "",
+                    args.get("paths") or (), args.get("model"), args.get("effort"), bool(named),
                 ))
             else:
                 job.answer = wrap_report(delegate(
-                    args["task"], workdir, args.get("session"), args.get("model"), args.get("effort")))
+                    args["task"], workdir, args.get("session"), args.get("model"), args.get("effort"),
+                    job.see))
         except Exception as e:
             job.error = str(e)
         finally:
-            job.done.set()
+            job.finish()
 
 
 def main(argv=None):
@@ -776,12 +1090,13 @@ def main(argv=None):
     asker = sub.add_parser("ask", help="ask from a shell, for agents without MCP")
     asker.add_argument("question", help="the question, or - to read it from stdin")
     asker.add_argument("--context", default="", help="your position and evidence")
-    asker.add_argument("--thread", default=env("THREAD", "cli"), help="name of the asking thread")
+    asker.add_argument("--thread", help="your own name, when you are one of several agents: you then "
+                                        "ask on your own branch of the advisor")
     asker.add_argument("--model", help="advisor model for this question (default: PING_CLAUDE_MODEL)")
     asker.add_argument("--effort", choices=EFFORTS, help="effort for this question (default: PING_CLAUDE_EFFORT)")
-    status = sub.add_parser("status", help="show the advisor session for this repository")
-    reset = sub.add_parser("reset", help="forget the advisor session; the next ping starts a new one")
-    reset.add_argument("--model", help="forget only this model's session (default: all of them)")
+    status = sub.add_parser("status", help="show the advisor sessions and branches for this repository")
+    reset = sub.add_parser("reset", help="forget the advisor sessions and branches; the next ping starts a new one")
+    reset.add_argument("--model", help="forget only this model's session and its branches (default: all of them)")
     for command in (asker, status, reset):
         command.add_argument("--workdir", default=os.getcwd(), help="checkout or worktree (default: here)")
     args = parser.parse_args(argv)
@@ -791,6 +1106,7 @@ def main(argv=None):
         model, effort = advisor_model(), advisor_effort()
         seconds("WAIT", "50")
         seconds("TIMEOUT", "1800")
+        seconds("OFFLINE_AFTER", "20")
         subagents = subagent_settings() if subagents_enabled() else None
         checkpoints = proactive()
         if threading.current_thread() is threading.main_thread():
@@ -801,20 +1117,27 @@ def main(argv=None):
             Server().serve()
         elif args.command == "ask":
             question = sys.stdin.read() if args.question == "-" else args.question
-            print(wrap(ask(question, args.workdir, args.thread, args.context,
-                           model=args.model, effort=args.effort)))
+            print(wrap(ask(question, args.workdir, args.thread or env("THREAD", "cli"), args.context,
+                           model=args.model, effort=args.effort, branch=bool(args.thread))))
         else:
             scope = repo_scope(os.path.realpath(args.workdir))
             home = state_dir(scope)
             if args.command == "reset":
-                with FileLock(os.path.join(home, "lock")):
+                with FileLock(os.path.join(home, "lock")), FileLock(os.path.join(home, "sessions.lock")):
                     sessions = read_sessions(home)
-                    if args.model:
+                    if args.model:  # the model's session, its aliases and its branches
                         gone = sessions.get(args.model, {}).get("alias_of") or args.model
+                        for entry in sessions.values():  # what its branches had asked
+                            if entry.get("model") == gone and entry.get("thread") \
+                                    and os.path.exists(branch_file(home, entry["thread"])):
+                                os.remove(branch_file(home, entry["thread"]))
                         sessions = {name: entry for name, entry in sessions.items()
-                                    if gone not in (name, entry.get("alias_of"))}
+                                    if gone not in (name, entry.get("alias_of"), entry.get("model"))}
                     else:
                         sessions = {}
+                        kept = os.path.dirname(branch_file(home, "any"))  # what the branches had asked
+                        for name in os.listdir(kept) if os.path.isdir(kept) else ():
+                            os.remove(os.path.join(kept, name))
                     write_sessions(home, sessions)
                 print("Advisor %s for %s forgotten." % (
                     "session of %s" % args.model if args.model else "sessions", scope))
@@ -831,6 +1154,10 @@ def main(argv=None):
                 for name in sorted(sessions):
                     if sessions[name].get("alias_of"):
                         print("alias:    %s -> %s" % (name, sessions[name]["alias_of"]))
+                    elif sessions[name].get("thread"):
+                        print("branch:   %s of %s  pings=%s  %s" % (
+                            sessions[name]["thread"], sessions[name].get("model"),
+                            sessions[name].get("pings", 0), sessions[name].get("session_id")))
                     else:
                         print("session:  %s  pings=%s  %s" % (
                             name, sessions[name].get("pings", 0), sessions[name].get("session_id")))
