@@ -29,6 +29,7 @@ that the worker hands tasks to. That part is optional and off by default.
 |---|---|
 | Claude cannot write code | Hard. The advisor starts with `--tools "Read,Grep,Glob"`, so no edit or shell tool exists in its session. `ping-claude` refuses to start if you configure a tool that can write or execute. The session also runs with `--restricted`: your Claude Code settings, hooks, plugins and skills are not loaded, and the file tools cannot read outside the worker's checkout. |
 | One advisor for all workers | Hard. Every ping to a model resumes that model's one Claude Code session, and a file lock makes concurrent pings take turns. Worktrees of one repository share an advisor; different repositories get different advisors, and so do different directories outside git. An agent that names its thread asks on a [branch](#branches) of that session instead: a copy that answers at the same time as the others. |
+| A second advisor answers beside Claude, if you turn it on | Hard for what it can change. [The second advisor](#a-second-advisor) is a model of the Antigravity CLI. It starts with deny rules for writing files, running commands and calling MCP servers, and Antigravity refuses those tools whatever the model tries. |
 | The worker pings Claude on its own at checkpoints | Soft. The checkpoints are in the server's MCP instructions, in the tool description and in the rules file. The worker model decides when one applies; nothing forces it. |
 | You never read Claude's output | By design. The advisor has no interface. Its answers go to the worker and to a local log file. |
 | Claude sees the uncommitted work | Hard. `ping-claude` runs `git status` and `git diff HEAD` in the worker's checkout and attaches the result to every ping, so it does not depend on the worker. |
@@ -42,6 +43,8 @@ that the worker hands tasks to. That part is optional and off by default.
   version tested. Each ping uses your Claude usage.
 - For subagents only: the [Codex](https://github.com/openai/codex) CLI, installed and
   signed in (`codex` on your `PATH`). 0.172.0 is the version tested.
+- For the second advisor only: the Antigravity CLI, installed and signed in (`agy` on
+  your `PATH`). 1.5.22 is the version tested.
 - macOS or Linux. Windows is untested; it has no `flock`, so only pings from the same
   agent session are serialized there.
 
@@ -187,6 +190,7 @@ Code.
 | Long calls, Antigravity CLI 1.5.20 | A ping that waited 300 s was ended by Antigravity after 3 minutes. |
 | A network that drops, Codex 0.172.0, called directly over MCP | The network was cut for 90 s under a running subagent. The waiting call returned 20 s after the subagent noticed and named the loss, returned again when the subagent was back, and the task finished. A subagent that was stopped at the timeout left no command running. |
 | Branches, Claude Code 2.1.333 with Claude Haiku, called from a shell | Two named threads asked in the same second. Both answered from what the shared advisor had been told before. One of them then read the other's exchange from its file, and the next ping to the shared advisor named both threads. |
+| A second advisor, Antigravity CLI 1.5.22 with Gemini 4 Carbon (High), called from a shell | One ping returned both opinions after 124 s; Claude Haiku had answered after 8 s. Asked to create a file, Carbon reported that `write_file` was refused, and the checkout was unchanged. In separate headless runs with Carbon (Low), the deny rules stopped file writes, commands in and outside the sandbox, and a subagent's write; without them all of these went through. An `unsandboxed(*)` deny rule alone did not stop a command outside the sandbox. |
 | Swarms, Antigravity CLI 1.5.20 with Gemini 4 Carbon, headless | In four small swarms the coordinator had the MCP tools and no worker had them; the workers did have the rules file. A worker's `ping-claude ask` failed inside the terminal sandbox and worked outside it. A worker in a `share` workspace and one in the coordinator's checkout reached the same advisor. These runs used version 0.3.0: no swarm has been run with branches yet. |
 
 ## Use it
@@ -250,6 +254,54 @@ Claude keeps working and `claude_reply` collects the result. If the agent sessio
 during a question, the server stays until Claude has finished. If the server is
 terminated (`SIGTERM`), it stops Claude too, so no stray Claude process keeps writing to
 the session.
+
+### A second advisor
+
+A worker can get two opinions on one ping: Claude's, and that of a second model that the
+Antigravity CLI runs. The setup this was built for is a Gemini 4 Neon worker that also
+hears Gemini 4 Carbon. Name the model where you register the server:
+
+```bash
+agy mcp add --env PING_CLAUDE_WAIT=150 --env PING_CLAUDE_SECOND=gemini-4-carbon-high ping-claude -- ping-claude
+```
+
+`agy models` lists the names. Every ping, from `ask_claude` or from the shell command,
+then does this:
+
+- The second advisor gets the same question, context, paths and diff as Claude, at the
+  same time. Neither sees the other's answer.
+- The answer carries both opinions. The worker is told to say where it agrees or
+  disagrees with each, and which one it follows where they disagree.
+- If the second advisor fails, the worker gets Claude's answer and one sentence with the
+  reason.
+- If Claude fails, for example because your usage has run out or Claude Code is signed
+  out, the worker waits for the second advisor and gets its opinion alone, with the
+  reason why Claude gave none. It is told to say so in its report. The ping fails only
+  when neither of them answers.
+
+How it differs from Claude:
+
+| | Claude | The second advisor |
+|---|---|---|
+| Run by | Claude Code | The Antigravity CLI (`agy --print`) |
+| Read-only | No tool that writes exists in its session | Its tools for files, commands and MCP servers are denied for the run (`--settings`), which also outranks your allow rules |
+| Finds code | Reads and searches | Reads files by path only, because commands are denied; `ping-claude` attaches the list of files that git tracks, or outside git of the files in the directory |
+| Memory | One session per repository, and branches | None: every ping starts new |
+| Usage | Your Claude usage | The Gemini quota of your Antigravity account, the one your worker uses |
+
+The Antigravity CLI takes its prompt only as an argument, so `ping-claude` writes the ping
+to a file that only you can read, tells the second advisor to read it, and deletes it
+after the run.
+
+Denied commands and MCP servers also keep the second advisor from pinging Claude in turn.
+It can still search the web and start Antigravity subagents; those run under the same
+deny rules. Its answers are in `log.jsonl`, not in the files of the branches.
+
+Without a network neither of them answers, because both need it.
+
+A ping takes as long as the slower of the two. In the one run so far, Gemini 4 Carbon
+(High) took 124 s on a repository of one file, so with `PING_CLAUDE_WAIT=150` expect a
+ticket now and then; `claude_reply` collects both opinions.
 
 ### Branches
 
@@ -452,6 +504,8 @@ All settings are environment variables of the `ping-claude` process.
 | `PING_CLAUDE_MODEL` | `claude-fable-5-2` | Default advisor model: an alias or a full model name. |
 | `PING_CLAUDE_EFFORT` | `xhigh` | Default reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. |
 | `PING_CLAUDE_TOOLS` | `Read,Grep,Glob` | Advisor tools. Only `Read`, `Grep`, `Glob`, `WebSearch` and `WebFetch` are accepted. The two web tools cannot change files, but a prompt injection in your code could use them to send code out in a URL. |
+| `PING_CLAUDE_SECOND` | not set | Model of [the second advisor](#a-second-advisor), as `agy models` names it, for example `gemini-4-carbon-high`. Not set or `off`: only Claude is asked. |
+| `PING_CLAUDE_AGY_BIN` | `agy` | Path of the Antigravity CLI, for the second advisor. |
 | `PING_CLAUDE_PROACTIVE` | `on` | `on` tells the worker to ping Claude on its own at the checkpoints. `off` leaves pings to your request. |
 | `PING_CLAUDE_WAIT` | `50` | Seconds a tool call blocks before it returns a ticket. Raise it if your client allows long tool calls, and keep it below the client's own limit. |
 | `PING_CLAUDE_TIMEOUT` | `1800` | Seconds before one Claude call or one subagent run is abandoned. `0` means no limit. |

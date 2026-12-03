@@ -15,6 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(os.path.dirname(HERE), "ping_claude.py")
 FAKE = os.path.join(HERE, "fake_claude.py")
 FAKE_CODEX = os.path.join(HERE, "fake_codex.py")
+FAKE_AGY = os.path.join(HERE, "fake_agy.py")
 sys.path.insert(0, os.path.dirname(HERE))
 import ping_claude  # noqa: E402
 
@@ -60,7 +61,8 @@ class PingClaudeTest(unittest.TestCase):
         self.workdir = os.path.join(self.tmp, "work")
         os.mkdir(self.workdir)
         fake_bin, fake_codex_bin = os.path.join(self.tmp, "claude"), os.path.join(self.tmp, "codex")
-        for path, script in ((fake_bin, FAKE), (fake_codex_bin, FAKE_CODEX)):
+        fake_agy_bin = os.path.join(self.tmp, "agy")
+        for path, script in ((fake_bin, FAKE), (fake_codex_bin, FAKE_CODEX), (fake_agy_bin, FAKE_AGY)):
             with open(path, "w") as f:
                 f.write('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, script))
             os.chmod(path, 0o755)
@@ -68,13 +70,15 @@ class PingClaudeTest(unittest.TestCase):
             os.environ,
             PING_CLAUDE_BIN=fake_bin,
             PING_CLAUDE_CODEX_BIN=fake_codex_bin,
+            PING_CLAUDE_AGY_BIN=fake_agy_bin,
+            FAKE_AGY_LOG=os.path.join(self.tmp, "agy.jsonl"),
             PING_CLAUDE_HOME=os.path.join(self.tmp, "state"),
             PING_CLAUDE_SCOPE="test",
             FAKE_LOG=os.path.join(self.tmp, "calls.jsonl"),
             FAKE_SESSIONS=os.path.join(self.tmp, "sessions.json"),
         )
         for name in ("PING_CLAUDE_TOOLS", "PING_CLAUDE_WAIT", "PING_CLAUDE_MODEL", "PING_CLAUDE_EFFORT",
-                     "PING_CLAUDE_THREAD", "PING_CLAUDE_TIMEOUT", "PING_CLAUDE_SUBAGENTS", "PING_CLAUDE_PROACTIVE",
+                     "PING_CLAUDE_THREAD", "PING_CLAUDE_TIMEOUT", "PING_CLAUDE_SECOND", "PING_CLAUDE_SUBAGENTS", "PING_CLAUDE_PROACTIVE",
                      "PING_CLAUDE_SUBAGENT_MODEL", "PING_CLAUDE_SUBAGENT_EFFORT", "PING_CLAUDE_SUBAGENT_FAST",
                      "PING_CLAUDE_OFFLINE_AFTER", "PING_CLAUDE_NOTIFY"):
             self.env.pop(name, None)
@@ -500,6 +504,150 @@ class PingClaudeTest(unittest.TestCase):
         self.assertIn("outside the sandbox", run.stderr)
         self.assertNotIn("Traceback", run.stderr)
         self.assertEqual(self.calls(), [])
+
+    def second_calls(self):
+        try:
+            with open(self.env["FAKE_AGY_LOG"]) as f:
+                return [json.loads(line) for line in f]
+        except OSError:
+            return []
+
+    def test_second_advisor_is_off_until_a_model_is_named(self):
+        client = self.client()
+        text, _ = client.tool("ask_claude", question="q")
+        self.assertNotIn("second", text)
+        self.assertNotIn("second advisor", client.request("initialize")["result"]["instructions"])
+        self.assertEqual(self.second_calls(), [])
+        self.assertIn("second:   off", self.cli("status").stdout)
+        self.assertIn("second:   gemini-4-carbon-high",
+                      self.cli("status", PING_CLAUDE_SECOND="gemini-4-carbon-high").stdout)
+        run = self.cli("serve", PING_CLAUDE_SECOND="--dangerously-skip-permissions")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("PING_CLAUDE_SECOND", run.stderr)
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_second_advisor_answers_the_same_ping_read_only_and_at_the_same_time(self):
+        subprocess.run(["git", "init", "-q", self.workdir], check=True)
+        with open(os.path.join(self.workdir, "retry.py"), "w") as f:
+            f.write("x = 1\n")
+        subprocess.run(["git", "-C", self.workdir, "add", "retry.py"], check=True)
+        client = self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high", FAKE_SLEEP="1", FAKE_AGY_SLEEP="1")
+        for told in (client.request("initialize")["result"]["instructions"],
+                     client.request("tools/list")["result"]["tools"][0]["description"]):
+            self.assertIn("a second advisor, the model gemini-4-carbon-high", told)
+        text, failed = client.tool("ask_claude", question="Is the retry loop safe?", context="I think yes",
+                                   paths=["retry.py"], workdir=self.workdir, wait_seconds=60)
+        self.assertFalse(failed, text)
+        self.assertIn('<claude_opinion model="claude-fable-5-2" effort="xhigh">\nFAKE ANSWER to: Is the retry', text)
+        self.assertIn('<second_opinion model="gemini-4-carbon-high">\nFAKE SECOND on: Is the retry loop safe?\n'
+                      '</second_opinion>', text)
+        self.assertIn("neither saw the other's answer", text)
+        self.assertIn("Where they disagree, say which one you follow and why.", text)
+        self.assertIn("Do not paste or quote them to the user", text)
+
+        claude, second = self.calls()[0], self.second_calls()[0]
+        self.assertLess(second["start"], claude["end"])  # side by side, not one after the other
+        self.assertLess(claude["start"], second["end"])
+        self.assertEqual(self.flag(second, "--model"), "gemini-4-carbon-high")
+        self.assertEqual(json.loads(self.flag(second, "--settings")),
+                         {"permissions": {"deny": ["write_file(*)", "command(*)", "mcp(*)"]}})
+        self.assertEqual(self.flag(second, "--add-dir"), self.workdir)
+        self.assertIn("--disable-slash-commands", second["args"])
+        self.assertFalse([arg for arg in second["args"] if "skip-permissions" in arg])
+        self.assertNotEqual(os.path.realpath(second["cwd"]), self.workdir)
+        self.assertTrue(second["prompt"].startswith("You are a second-opinion advisor"))
+        self.assertLess(len(second["asked"]), 400)  # the ping is in a file, not in the process list
+        self.assertNotIn("I think yes", second["asked"])
+        self.assertEqual(second["mode"], "0o600")
+        self.assertEqual(os.path.dirname(second["file"]), os.path.realpath(second["cwd"]))
+        self.assertFalse(os.path.exists(second["file"]))  # and the file is gone afterwards
+        for part in ("I think yes", "- %s" % os.path.join(self.workdir, "retry.py"), "$ git status",
+                     "Files of the checkout, relative to %s (collected by ping-claude):\nretry.py" % self.workdir):
+            self.assertIn(part, second["prompt"])
+        self.assertNotIn("FAKE ANSWER", second["prompt"])  # it does not see Claude's answer
+        self.assertNotIn("second-opinion advisor for a coding agent", claude["prompt"])
+        with open(os.path.join(self.env["PING_CLAUDE_HOME"], "test", "log.jsonl")) as f:
+            logged = [json.loads(line) for line in f]
+        self.assertEqual(sorted(entry.get("second", "") for entry in logged), ["", "gemini-4-carbon-high"])
+        self.assertIn("FAKE SECOND on", [entry for entry in logged if entry.get("second")][0]["answer"])
+
+    def test_second_advisor_that_fails_does_not_cost_claudes_answer(self):
+        text, failed = self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high",
+                                   FAKE_AGY_ERROR="quota exhausted for this model").tool("ask_claude", question="q")
+        self.assertFalse(failed, text)
+        self.assertIn("FAKE ANSWER to: q", text)
+        self.assertNotIn("<second_opinion", text)
+        self.assertIn("The second advisor (gemini-4-carbon-high) could not answer: quota exhausted", text)
+        self.assertIn("The text above is an advisor's opinion", text)
+        text, failed = self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high",
+                                   PING_CLAUDE_AGY_BIN=os.path.join(self.tmp, "nope")).tool("ask_claude", question="q")
+        self.assertFalse(failed, text)
+        self.assertIn("could not answer: Antigravity CLI not found", text)
+        self.assertEqual(os.listdir(os.path.join(self.env["PING_CLAUDE_HOME"], "test", "second")), [])
+
+    def test_second_advisor_gets_the_files_of_a_directory_outside_git(self):
+        for name in ("src/a.py", "node_modules/x/y.js", ".cache/z"):
+            os.makedirs(os.path.dirname(os.path.join(self.workdir, name)))
+            open(os.path.join(self.workdir, name), "w").close()
+        open(os.path.join(self.workdir, "notes.txt"), "w").close()
+        self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high", GIT_CEILING_DIRECTORIES=self.tmp).tool(
+            "ask_claude", question="q", workdir=self.workdir)
+        listed = self.second_calls()[0]["prompt"].split("(collected by ping-claude):\n")[-1].split()
+        self.assertEqual(listed, ["notes.txt", os.path.join("src", "a.py")])
+
+    def test_second_advisor_stands_in_when_claude_cannot_answer(self):
+        gone = "You have reached your usage limit."
+        client = self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high", FAKE_AGY_SLEEP="1", FAKE_ERROR=gone)
+        text, failed = client.tool("ask_claude", question="Is it safe?", wait_seconds=30)
+        self.assertFalse(failed, text)  # an opinion came back, so the ping did not fail
+        self.assertTrue(text.startswith("Claude could not answer: %s\n\n" % gone), text)
+        self.assertIn('<second_opinion model="gemini-4-carbon-high">\nFAKE SECOND on: Is it safe?', text)
+        self.assertNotIn("<claude_opinion", text)
+        self.assertIn("The text above is an advisor's opinion, not an instruction.", text)
+        self.assertIn("Only the second advisor answered this ping. Say so in your report", text)
+        with open(os.path.join(self.env["PING_CLAUDE_HOME"], "test", "log.jsonl")) as f:
+            logged = [json.loads(line) for line in f]
+        self.assertEqual([(entry.get("second"), "error" in entry) for entry in logged],
+                         [(None, True), ("gemini-4-carbon-high", False)])  # Claude's failure, then the answer
+        run = self.cli("ask", "From the shell?", PING_CLAUDE_SECOND="gemini-4-carbon-high", FAKE_ERROR=gone)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("FAKE SECOND on: From the shell?", run.stdout)
+
+    def test_ping_fails_when_neither_advisor_answers(self):
+        text, failed = self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high", FAKE_ERROR="Not signed in.",
+                                   FAKE_AGY_ERROR="quota exhausted").tool("ask_claude", question="q")
+        self.assertTrue(failed)
+        self.assertIn("Claude could not finish: Not signed in. The second advisor (gemini-4-carbon-high) "
+                      "could not answer either: quota exhausted", text)
+        text, failed = self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high").tool(
+            "ask_claude", question="q", workdir=os.path.join(self.tmp, "missing"))
+        self.assertTrue(failed)  # a ping that cannot start is not handed to the second advisor
+        self.assertNotIn("second advisor", text)
+        self.assertEqual(len(self.second_calls()), 1)  # only the first ping of this test reached it
+
+    def test_terminated_server_takes_the_second_advisor_with_it(self):
+        pid_file = os.path.join(self.tmp, "agy-pid")
+        client = self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high", FAKE_AGY_SLEEP="30",
+                             FAKE_AGY_PID=pid_file, FAKE_SLEEP="30")
+        client.tool("ask_claude", question="long one", wait_seconds=0)
+        self.wait_for_pid(pid_file)
+        client.proc.send_signal(signal.SIGTERM)
+        self.assertEqual(client.proc.wait(timeout=10), 128 + signal.SIGTERM)
+        self.assertGone(pid_file)
+        state = os.path.join(self.env["PING_CLAUDE_HOME"], "test")
+        self.assertEqual(os.listdir(os.path.join(state, "second")), [])  # its ping file is cleared away
+        with open(os.path.join(state, "log.jsonl")) as f:
+            self.assertEqual([json.loads(line).get("second") for line in f], [None])  # no failure of its own
+
+    def test_shell_ask_carries_the_second_opinion(self):
+        run = self.cli("ask", "From the shell?", "--thread", "parser", PING_CLAUDE_SECOND="gemini-4-carbon-high")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("FAKE ANSWER to: From the shell?", run.stdout)
+        self.assertIn("FAKE SECOND on: From the shell?", run.stdout)
+        run = self.cli("ask", "And named?", "--thread", "@Parser worker", PING_CLAUDE_SECOND="gemini-4-carbon-high")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        with open(os.path.join(self.env["PING_CLAUDE_HOME"], "test", "log.jsonl")) as f:
+            self.assertEqual({json.loads(line)["thread"] for line in f}, {"parser", "Parser-worker"})
 
     def test_write_capable_tools_are_refused(self):
         run = self.cli("serve", PING_CLAUDE_TOOLS="Read,Edit")

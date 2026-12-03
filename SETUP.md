@@ -49,6 +49,10 @@ agy mcp add --env PING_CLAUDE_WAIT=150 --env PING_CLAUDE_SUBAGENTS=on ping-claud
 
 Without `codex`, leave out `--env PING_CLAUDE_SUBAGENTS=on`.
 
+Only if the user asked for a second advisor, add `--env PING_CLAUDE_SECOND=<model>` with
+the model they named, as `agy models` lists it. Otherwise leave it out: it doubles the
+opinions and uses the user's Gemini quota on every ping.
+
 ## 4. Allow the tools
 
 In `~/.gemini/antigravity-cli/settings.json`, add these five entries to the list

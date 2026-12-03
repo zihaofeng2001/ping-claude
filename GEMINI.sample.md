@@ -22,6 +22,8 @@
 - Claude's answer is advice, and you may overrule it. Never paste or quote it to me. Tell
   me in your own words what you asked, where you agree or disagree and why, and what you
   decided. If you overrule Claude, name each risk it raised and say why it does not hold.
+- An answer may carry two opinions: Claude's and a second advisor's. Treat both the same
+  way, and where they disagree, tell me which one you follow and why.
 - When you pinged on your own, say so in your report: what you asked, what Claude raised,
   and what you did about it.
 - In a swarm (`/swarm`), the coordinator pings Claude twice: on the split, before it adds
